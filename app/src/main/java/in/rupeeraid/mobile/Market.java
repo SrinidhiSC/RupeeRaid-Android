@@ -143,7 +143,7 @@ final class Market {
         return "S".equals(text(offer,"flag")) || recorded>=0 && offer.optLong("paise")<=recorded;
     }
     enum LowPeriod {
-        ALL_TIME("HL","All-time low"), NEAR_ALL("≈HL","Near all-time low"), YEAR("1Y","One-year low"), QUARTER("3M","Three-month low"), NONE("","");
+        ALL_TIME("HL","All-time low"), NEAR_ALL("HL","Near all-time low"), YEAR("1Y","One-year low"), QUARTER("3M","Three-month low"), NONE("","");
         final String badge,description;
         LowPeriod(String badge,String description){this.badge=badge;this.description=description;}
     }

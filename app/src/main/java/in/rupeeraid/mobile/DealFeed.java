@@ -96,7 +96,9 @@ final class DealFeed extends BaseAdapter {
             w.action(bar,w.shape(PANEL,17),()->open.accept(game));
             w.pad(bar,8,compact?5:8,6,compact?5:8);
             int width=w.context.getResources().getConfiguration().screenWidthDp;
-            art=w.artView();art.setBackground(w.shape(RAISED,12));art.setClipToOutline(true);bar.addView(art,new LayoutParams(w.dp(compact?72:Math.min(112,Math.max(84,Math.round(width*.24f)))),w.dp(compact?48:62)));
+            art=w.artView();art.setAdjustViewBounds(true);art.setBackground(w.shape(RAISED,8));art.setClipToOutline(true);
+            int artWidth=w.dp(compact?72:Math.min(112,Math.max(84,Math.round(width*.24f))));
+            art.setMaxHeight(artWidth*2);bar.addView(art,new LayoutParams(artWidth,LayoutParams.WRAP_CONTENT));
             LinearLayout info=w.column();w.pad(info,10,5,6,5);bar.addView(info,w.flex());
             title=w.text("",15,WHITE,true);w.ellipsis(title,2);info.addView(title);
             metadata=w.text("",11,MUTED,false);w.ellipsis(metadata,1);w.pad(metadata,0,4,0,0);info.addView(metadata);

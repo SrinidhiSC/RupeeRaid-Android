@@ -341,7 +341,7 @@ final class MarketScreen {
         if(mode.equals("welcome"))return;
         w.action(brand,w.shape(BAR,6),()->go("home"));
         View spacer=new View(a);header.addView(spacer,new LinearLayout.LayoutParams(0,1,1));
-        header.addView(w.iconButton("search","Search games",()->go("search")),square(42));
+        header.addView(w.iconButton("search","Search games",()->{if("wishlist".equals(section))searchWishlist();else go("search");}),square(42));
         FrameLayout bell=w.iconButton("bell","Price alert inbox",()->go("alerts"));
         unreadBadge=w.text("",9,INK,true);unreadBadge.setGravity(Gravity.CENTER);w.pad(unreadBadge,3,0,3,0);unreadBadge.setBackground(w.shape(LILAC,8));
         bell.addView(unreadBadge,new FrameLayout.LayoutParams(-2,w.dp(14),Gravity.TOP|Gravity.END));header.addView(bell,square(42));
@@ -556,14 +556,6 @@ final class MarketScreen {
                 :section.equals("search")?searchRows():rows(section,order);
         if(wishlist && !priceDrm.isEmpty())entries.removeIf(game->!Market.cheapestMatches(game,priceDrm));
         feed.add(listHeading(entries,priceDrm));
-        if(wishlist){
-            LinearLayout filters=w.row();w.pad(filters,14,0,14,6);
-            filters.addView(w.button(wishlistQuery.isEmpty()?"Search wishlist":wishlistQuery,false,this::searchWishlist),w.flex());
-            filters.addView(w.button("DRM · "+DrmFilter.label(priceDrm),false,()->DrmFilter.chooseWishlist(a,priceDrm,values->{
-                wishlistDrm=values;render(false);
-            })),w.flex());
-            feed.add(filters);
-        }
         boolean grid=section.equals("library") && a.getSharedPreferences("appearance",0).getBoolean("libraryGrid",true);
         if(section.equals("library")){
             long total=0;int priced=0;
@@ -634,6 +626,13 @@ final class MarketScreen {
         all.setMinHeight(w.dp(40));all.setContentDescription("See all "+name.toLowerCase(Locale.ROOT));
         w.action(all,w.shape(BG,6),()->go(target));h.addView(all);return h;
     }
+    private void wishlistOptions(Set<String> priceDrm){
+        new AlertDialog.Builder(a).setTitle("Sort and filter")
+                .setItems(new String[]{"Sort · "+order,"DRM · "+DrmFilter.label(priceDrm)},(d,i)->{
+                    if(i==0)chooseSort("Sort wishlist",order,choice->{order=choice;render(false);});
+                    else DrmFilter.chooseWishlist(a,priceDrm,values->{wishlistDrm=values;render(false);});
+                }).setNegativeButton("Close",null).show();
+    }
     private void searchWishlist(){
         EditText input=new EditText(a);input.setSingleLine();input.setHint("Game title");input.setText(wishlistQuery);
         new AlertDialog.Builder(a).setTitle("Search wishlist").setView(input)
@@ -656,9 +655,9 @@ final class MarketScreen {
         if(section.equals("search") && !searchStatus.isEmpty() && count>0)countLabel=searchStatus;
         TextView sub=w.text(countLabel,12,MUTED,false);w.pad(sub,0,4,0,0);stack.addView(sub);h.addView(stack,w.flex());
         LinearLayout sort=w.row();w.pad(sort,10,8,9,8);sort.addView(new Icon(a,"sort",LILAC),square(16));
-        TextView sortLabel=w.text(order.equals("Default")?"Sort":order,13,LILAC,true);w.pad(sortLabel,5,0,0,0);sort.addView(sortLabel);
+        TextView sortLabel=w.text(section.equals("wishlist")?"Sort and filter":order.equals("Default")?"Sort":order,13,LILAC,true);w.pad(sortLabel,5,0,0,0);sort.addView(sortLabel);
         sort.setMinimumHeight(w.dp(40));sort.setContentDescription("Sort games");
-        w.action(sort,w.shape(PANEL,7),()->chooseSort("Sort games",order,choice->{order=choice;render(false);}));
+        w.action(sort,w.shape(PANEL,7),()->{if(section.equals("wishlist"))wishlistOptions(priceDrm);else chooseSort("Sort games",order,choice->{order=choice;render(false);});});
         if(section.equals("library")){
             boolean grid=a.getSharedPreferences("appearance",0).getBoolean("libraryGrid",true);
             String layout=grid?"Switch to list":"Switch to grid";
