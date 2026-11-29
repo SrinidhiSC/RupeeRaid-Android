@@ -29,6 +29,9 @@ public final class AlertJob extends JobService {
         if(PriceAlerts.STORE_LOW.equals(mode))return "Store historical low";
         return PriceAlerts.TARGET.equals(mode)?"Target price reached":"Price drop";
     }
+    static String eventLabel(JSONObject event){
+        return event.optBoolean("nearLow")?"Near all-time low":label(event.optString("mode"));
+    }
     static void deliver(Context c,PriceAlerts alerts) throws Exception{
         NotificationManager manager=c.getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL,"Game price alerts",NotificationManager.IMPORTANCE_DEFAULT));
@@ -37,26 +40,32 @@ public final class AlertJob extends JobService {
         java.util.List<JSONObject> fresh=new java.util.ArrayList<>();
         java.util.Map<String,String> games=new java.util.LinkedHashMap<>();
         Notification.InboxStyle lines=new Notification.InboxStyle();
-        for(JSONObject event:Market.objects(alerts.inbox)){
-            if(event.optBoolean("delivered") || event.optBoolean("read"))continue;
+        boolean hasNew=false;
+        for(int i=alerts.inbox.length()-1;i>=0;i--){
+            JSONObject event=alerts.inbox.getJSONObject(i);
+            if(event.optBoolean("read"))continue;
+            hasNew |= !event.optBoolean("delivered");
             JSONObject game=event.getJSONObject("game");
             String title=Market.text(game,"title");
-            games.put(game.getString("id"),title);
-            if(fresh.size()<6)lines.addLine(label(event.getString("mode"))+" · "+title+" · "+MarketWidgets.money(event.getLong("amount")));
+            boolean firstForGame=games.putIfAbsent(game.getString("id"),title)==null;
+            if(firstForGame && games.size()<=6)lines.addLine(eventLabel(event)+" · "+title+" · "+MarketWidgets.money(event.getLong("amount")));
             fresh.add(event);
         }
-        if(fresh.isEmpty())return;
+        if(!hasNew)return;
         JSONObject first=fresh.get(0);
         java.util.List<String> titles=new java.util.ArrayList<>(games.values());
         String summary=String.join(", ",titles.subList(0,Math.min(2,titles.size())));
         if(titles.size()>2)summary+=" and "+(titles.size()-2)+" more";
         Intent view=new Intent(c,MainActivity.class).setAction("in.rupeeraid.mobile.PRICE_ALERT");
-        String heading="Price alerts for "+titles.size()+(titles.size()==1?" game":" games");
+        String heading=titles.size()==1?titles.get(0)+" price alert":titles.get(0)+" and "+(titles.size()-1)
+                +(titles.size()==2?" other game are on sale":" other games are on sale");
         if(fresh.size()==1){
-            heading=label(first.getString("mode"))+" · "+titles.get(0);
+            heading=eventLabel(first)+" · "+titles.get(0);
             summary=MarketWidgets.money(first.getLong("amount"))+" at "+Market.text(first,"shop");
             view.putExtra("alertId",first.getString("id"));
         }
+        String batch=java.util.UUID.randomUUID().toString();
+        if(games.size()>1)view.putExtra("alertBatch",batch);
         PendingIntent pending=PendingIntent.getActivity(c,JOB,view,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         android.graphics.Bitmap badge=android.graphics.Bitmap.createBitmap(128,128,android.graphics.Bitmap.Config.ARGB_8888);
         android.graphics.Canvas canvas=new android.graphics.Canvas(badge);
@@ -68,7 +77,7 @@ public final class AlertJob extends JobService {
             .setStyle(lines.setBigContentTitle(heading).setSummaryText(summary)).setTimeoutAfter(30L*24*60*60*1000)
             .setAutoCancel(true).setContentIntent(pending).build();
         manager.notify(JOB,note);
-        for(JSONObject event:fresh)event.put("delivered",true);
+        for(JSONObject event:fresh)event.put("delivered",true).put("batch",batch);
         alerts.save();
     }
     @Override public boolean onStartJob(JobParameters params){

@@ -112,7 +112,7 @@ final class MarketWidgets {
     }
     static int lowColor(Market.LowPeriod tier){
         switch(tier){
-            case ALL_TIME:return 0xfff43f5e;
+            case NEAR_ALL:case ALL_TIME:return 0xfff43f5e;
             case YEAR:return 0xff34d399;
             case QUARTER:return 0xff06b6d4;
             default:return WHITE;
@@ -146,7 +146,7 @@ final class MarketWidgets {
     private RequestBuilder<Drawable> artwork(ImageView view,String url) {
         boolean cache=context.getSharedPreferences("appearance",0).getBoolean("cacheImages",true);
         return Glide.with(view).load(url).diskCacheStrategy(cache
-                ? com.bumptech.glide.load.engine.DiskCacheStrategy.AUTOMATIC
+                ? com.bumptech.glide.load.engine.DiskCacheStrategy.DATA
                 : com.bumptech.glide.load.engine.DiskCacheStrategy.NONE);
     }
     void addBadge(LinearLayout row, TextView badge) {
@@ -177,12 +177,13 @@ final class MarketWidgets {
         }).into(view);
     }
     void rowArt(ImageView view,String url,String thumbnail){
+        view.setScaleType(ImageView.ScaleType.FIT_CENTER);
         if(url.equals(view.getTag()))return;
         view.setTag(url);
         RequestBuilder<Drawable> request=artwork(view,url.isEmpty()?null:url)
-                .centerCrop().dontAnimate().placeholder(R.drawable.art_placeholder).error(R.drawable.art_placeholder);
+                .fitCenter().dontAnimate().placeholder(R.drawable.art_placeholder).error(R.drawable.art_placeholder);
         if(!thumbnail.isEmpty() && !url.equals(thumbnail)){
-            RequestBuilder<Drawable> small=artwork(view,thumbnail).centerCrop().dontAnimate();
+            RequestBuilder<Drawable> small=artwork(view,thumbnail).fitCenter().dontAnimate();
             request.thumbnail(small).error(small.clone().error(R.drawable.art_placeholder));
         }
         request.into(view);

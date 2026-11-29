@@ -39,7 +39,8 @@ final class MarketScreen {
     private String section="home",query="",order="Default",listKey="",headerMode="",returnFromSearch="home";
     private JSONObject selected;
     private GamePage gamePage;
-    private Set<String> drm;
+    private Set<String> drm,wishlistDrm;
+    private String wishlistQuery="";
     private final Deque<JSONObject> trail=new ArrayDeque<>();
     private String restoredId="",restoredTab="";
     private JSONArray catalogResults=new JSONArray();
@@ -193,6 +194,8 @@ final class MarketScreen {
     void restore(Bundle bundle){
         restoredActivity=true;settingsOffset=bundle.getInt("settingsOffset");
         section=bundle.getString("route",startupTab());
+        wishlistQuery=bundle.getString("wishlistQuery","");alertBatch=bundle.getString("alertBatch");
+        if(bundle.containsKey("wishlistDrm"))wishlistDrm=new LinkedHashSet<>(bundle.getStringArrayList("wishlistDrm"));
         order=bundle.getString("sort",defaultSort());query=bundle.getString("query","");
         listKey=bundle.getString("listKey","");int[] position=bundle.getIntArray("position");
         if(position!=null)positions.put(listKey,position);
@@ -201,6 +204,8 @@ final class MarketScreen {
     }
     void save(Bundle bundle){
         bundle.putInt("settingsOffset",settingsScroll==null?0:settingsScroll.getScrollY());
+        bundle.putString("wishlistQuery",wishlistQuery);bundle.putString("alertBatch",alertBatch);
+        if(wishlistDrm!=null)bundle.putStringArrayList("wishlistDrm",new ArrayList<>(wishlistDrm));
         remember();bundle.putString("route",section);bundle.putString("sort",order);
         bundle.putString("query",query);bundle.putString("listKey",listKey);bundle.putIntArray("position",positions.get(listKey));bundle.putInt("carousel",carouselX);
         if(selected!=null){bundle.putString("gameId",Market.text(selected,"id"));bundle.putString("gameTab",gamePage==null?"offers":gamePage.tab);}
@@ -209,7 +214,10 @@ final class MarketScreen {
         if(list!=null && list.getChildCount()>0)positions.put(listKey,new int[]{list.getFirstVisiblePosition(),list.getChildAt(0).getTop()});
         if(shelf!=null)carouselX=shelf.getScrollX();
     }
+    private String alertBatch;
+    void openAlertBatch(String batch){go("alerts");alertBatch=batch;render(false);}
     void go(String destination){
+        alertBatch=null;
         if(!a.signedIn)return;
         if("search".equals(destination) && !"search".equals(section)){
             returnFromSearch=section;openKeyboard=true;
@@ -518,7 +526,9 @@ final class MarketScreen {
         list.setAdapter(buildFeed());
     }
     private DealFeed buildFeed(){
-        DealFeed feed=new DealFeed(w,Market.ALL,this::detail,g->a.gameRule(Market.text(g,"id"))!=null,g->AlertEditor.open(a,g));
+        boolean wishlist="wishlist".equals(section);
+        Set<String> priceDrm=wishlist && wishlistDrm!=null?wishlistDrm:drm;
+        DealFeed feed=new DealFeed(w,Market.ALL,priceDrm,this::detail,g->a.gameRule(Market.text(g,"id"))!=null,g->AlertEditor.open(a,g));
         if(section.equals("home")){
             feed.add(quickFilters());
             if(a.data.optLong("saved")==0){
@@ -542,8 +552,18 @@ final class MarketScreen {
             if(trending.isEmpty() && !any)feed.add(empty(emptyMessage(),false));
             feed.add(attribution());return feed;
         }
-        List<JSONObject> entries=section.equals("search")?searchRows():rows(section,order);
-        feed.add(listHeading(entries.size()));
+        List<JSONObject> entries=wishlist?Market.rows(a.data,section,Market.ALL,wishlistQuery,order,false,priceDrm)
+                :section.equals("search")?searchRows():rows(section,order);
+        if(wishlist && !priceDrm.isEmpty())entries.removeIf(game->!Market.cheapestMatches(game,priceDrm));
+        feed.add(listHeading(entries,priceDrm));
+        if(wishlist){
+            LinearLayout filters=w.row();w.pad(filters,14,0,14,6);
+            filters.addView(w.button(wishlistQuery.isEmpty()?"Search wishlist":wishlistQuery,false,this::searchWishlist),w.flex());
+            filters.addView(w.button("DRM · "+DrmFilter.label(priceDrm),false,()->DrmFilter.chooseWishlist(a,priceDrm,values->{
+                wishlistDrm=values;render(false);
+            })),w.flex());
+            feed.add(filters);
+        }
         boolean grid=section.equals("library") && a.getSharedPreferences("appearance",0).getBoolean("libraryGrid",true);
         if(section.equals("library")){
             long total=0;int priced=0;
@@ -614,13 +634,20 @@ final class MarketScreen {
         all.setMinHeight(w.dp(40));all.setContentDescription("See all "+name.toLowerCase(Locale.ROOT));
         w.action(all,w.shape(BG,6),()->go(target));h.addView(all);return h;
     }
-    private LinearLayout listHeading(int count){
+    private void searchWishlist(){
+        EditText input=new EditText(a);input.setSingleLine();input.setHint("Game title");input.setText(wishlistQuery);
+        new AlertDialog.Builder(a).setTitle("Search wishlist").setView(input)
+                .setPositiveButton("Search",(d,i)->{wishlistQuery=input.getText().toString().trim();render(false);})
+                .setNeutralButton("Clear",(d,i)->{wishlistQuery="";render(false);}).setNegativeButton("Cancel",null).show();
+    }
+    private LinearLayout listHeading(List<JSONObject> entries,Set<String> priceDrm){
+        int count=entries.size();
         LinearLayout h=w.row();w.pad(h,15,13,10,12);
         LinearLayout stack=w.column();stack.addView(w.text(section.equals("search") && catalogQuery.isEmpty()?"Suggestions":title(section),25,WHITE,true));
         String countLabel=count+(count==1?" game":" games");
         if(section.equals("wishlist")){
             int sale=0;long saved=0;
-            for(JSONObject game:Market.objects(a.data.optJSONArray("wishlist"))){JSONObject offer=Market.best(game,Market.ALL,drm);
+            for(JSONObject game:entries){JSONObject offer=Market.best(game,Market.ALL,priceDrm);
                 if(offer!=null && offer.optLong("regular",-1)>offer.optLong("paise",-1)){sale++;saved+=offer.optLong("regular")-offer.optLong("paise");}}
             if(sale>0)countLabel+="  ·  "+sale+" on sale · Save "+money(saved);
         }
@@ -827,6 +854,18 @@ final class MarketScreen {
     }
     private void alerts(){
         LinearLayout page=page();addText(page,"Price alerts",26,WHITE,true,0);
+        if(alertBatch!=null){
+            addText(page,"Games in this notification",16,LILAC,true,6);
+            Set<String> shown=new HashSet<>();
+            List<JSONObject> events=Market.objects(a.alertState.optJSONArray("inbox"));
+            Collections.reverse(events);
+            for(JSONObject event:events){
+                JSONObject game=event.optJSONObject("game");
+                if(!alertBatch.equals(event.optString("batch")) || game==null || !shown.add(game.optString("id")))continue;
+                pageAction(page,game.optString("title")+"  ·  "+money(event.optLong("amount")),false,()->a.openEvent(event.optString("id")));
+            }
+            pageAction(page,"All price alerts",false,()->go("alerts"));return;
+        }
         JSONObject rules=a.alertState.optJSONObject("rules");
         JSONArray inbox=a.alertState.optJSONArray("inbox");int count=rules==null?0:rules.length(),unread=0;
         for(JSONObject event:Market.objects(inbox))if(!event.optBoolean("read"))unread++;
@@ -849,13 +888,13 @@ final class MarketScreen {
         for(int i=inbox==null?0:inbox.length();i>0;i--){
             JSONObject e=inbox.optJSONObject(i-1);if(e==null || e.optJSONObject("game")==null)continue;
             String title=Market.text(e.optJSONObject("game"),"title"),price=money(e.optLong("amount"));
-            String label=AlertJob.label(Market.text(e,"mode")),shop=Market.text(e,"shop");
+            String label=AlertJob.eventLabel(e),shop=Market.text(e,"shop");
             boolean unreadEvent=!e.optBoolean("read");
             LinearLayout row=w.row();w.pad(row,10,0,10,0);row.setMinimumHeight(w.dp(48));page.addView(row);
             TextView name=w.text((unreadEvent?"●  ":"")+title,14,WHITE,unreadEvent);
             name.setSingleLine();name.setEllipsize(android.text.TextUtils.TruncateAt.END);row.addView(name,w.flex());
             TextView value=w.text(price,14,LILAC,true);w.pad(value,8,0,0,0);row.addView(value);
-            String details=label+" · "+price+" at "+shop+"\nPreviously "+money(e.optLong("previous"))
+            String details=label+" · "+price+" at "+shop+(e.has("previous")?"\nPreviously "+money(e.optLong("previous")):"")
                 +"\n"+DateFormat.getDateTimeInstance().format(new Date(e.optLong("when")*1000));
             if(e.has("previousStoreLow"))details+="\nPreviously reported store low · "+money(e.optLong("previousStoreLow"));
             final String message=details;

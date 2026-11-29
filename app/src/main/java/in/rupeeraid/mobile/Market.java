@@ -129,6 +129,11 @@ final class Market {
         return lowest;
     }
 
+    static boolean cheapestMatches(JSONObject game,Set<String> drm){
+        JSONObject any=best(game,ALL), match=best(game,ALL,drm);
+        return match!=null && any!=null && match.optLong("paise")==any.optLong("paise");
+    }
+
     static boolean historical(JSONObject offer) {
         return offer != null && offer.has("paise") && ("H".equals(text(offer,"flag")) || "N".equals(text(offer,"flag")));
     }
@@ -138,7 +143,7 @@ final class Market {
         return "S".equals(text(offer,"flag")) || recorded>=0 && offer.optLong("paise")<=recorded;
     }
     enum LowPeriod {
-        ALL_TIME("HL","All-time low"), YEAR("1Y","One-year low"), QUARTER("3M","Three-month low"), NONE("","");
+        ALL_TIME("HL","All-time low"), NEAR_ALL("≈HL","Near all-time low"), YEAR("1Y","One-year low"), QUARTER("3M","Three-month low"), NONE("","");
         final String badge,description;
         LowPeriod(String badge,String description){this.badge=badge;this.description=description;}
     }
@@ -146,11 +151,15 @@ final class Market {
         if(offer==null || offer.optLong("paise",-1)<0 || !active(offer,System.currentTimeMillis()/1000))return LowPeriod.NONE;
         long amount=offer.optLong("paise");
         if(amount>offer.optLong("currentFloor",Long.MAX_VALUE))return LowPeriod.NONE;
+        if(amount==0)return LowPeriod.ALL_TIME;
         long year=offer.optLong("yearLow",-1),quarter=offer.optLong("quarterLow",-1);
         if((year<0 || amount<=year) && (quarter<0 || amount<=quarter) && amount<=offer.optLong("storeLow",Long.MAX_VALUE)
-                && (historical(offer) || amount==offer.optLong("allLow",-1)))return LowPeriod.ALL_TIME;
-        if(amount==year && (quarter<0 || amount<=quarter))return LowPeriod.YEAR;
-        return amount==quarter?LowPeriod.QUARTER:LowPeriod.NONE;
+                && (historical(offer) || amount<=offer.optLong("allLow",-1)))return LowPeriod.ALL_TIME;
+        long record=offer.optLong("allLow",-1);
+        if("INR".equals(text(offer,"currency")) && record>0 && record%100==0 && amount>record && amount-record<50
+                && (year<0 || year>=record) && (quarter<0 || quarter>=record))return LowPeriod.NEAR_ALL;
+        if(amount<=year && (quarter<0 || amount<=quarter))return LowPeriod.YEAR;
+        return amount<=quarter?LowPeriod.QUARTER:LowPeriod.NONE;
     }
 
     static List<JSONObject> objects(JSONArray array) {
@@ -191,7 +200,7 @@ final class Market {
             if(!drm.isEmpty() && quote==null && ("deals".equals(section) || "trending".equals(section)))continue;
             if("budget".equals(section) && (quote==null || quote.optLong("paise",-1)<0 || quote.optLong("paise")>=30000))continue;
             if ("free".equals(section) && (quote == null || quote.optLong("paise") != 0)) continue;
-            if ("lows".equals(section) && !historical(quote)) continue;
+            if ("lows".equals(section) && lowPeriod(quote)!=LowPeriod.ALL_TIME) continue;
             if ("best".equals(section) && (quote == null || quote.optInt("cut") == 0)) continue;
             String id=text(game,"id");
             JSONObject existing=unique.get(id);

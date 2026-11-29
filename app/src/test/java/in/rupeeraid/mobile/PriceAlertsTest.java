@@ -6,6 +6,27 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class PriceAlertsTest {
+    @Test public void discountedFreeAndNearRecordTriggerWishlistAlertsOnce() throws Exception{
+        JSONObject first=MobileApiTest.game(),second=new JSONObject(first.toString()).put("id",UUID.randomUUID().toString());
+        PriceAlerts alerts=new PriceAlerts(memory);
+        alerts.configureUniversal(new JSONArray().put(first).put(second),PriceAlerts.QUARTER_LOW,new JSONArray("[61]"));
+        JSONObject near=quote(61,303920,now,"S").put("allLow",303900);
+        JSONObject free=quote(61,0,now,"S");
+        assertEquals(Market.LowPeriod.NEAR_ALL,Market.lowPeriod(near));
+        assertEquals(Market.LowPeriod.ALL_TIME,Market.lowPeriod(free));
+        JSONObject prices=prices(near).put(second.getString("id"),new JSONArray().put(free));
+        assertEquals(2,alerts.observe(prices,now).length());
+        assertEquals(0,new PriceAlerts(memory).observe(prices,now+1).length());
+    }
+    @Test public void wishlistDrmRequiresMatchingCheapestPriceAndAllowsTies() throws Exception{
+        JSONObject epic=quote(16,100,now,"").put("shop","Epic Games Store");
+        JSONObject key=quote(36,200,now,"").put("shop","GreenManGaming").put("drm",new JSONArray().put("Steam"));
+        JSONObject game=MobileApiTest.game().put("offers",new JSONArray().put(epic).put(key));
+        assertFalse(Market.cheapestMatches(game,Collections.singleton("Steam")));
+        key.put("paise",100);
+        assertTrue(Market.cheapestMatches(game,Collections.singleton("Steam")));
+        assertFalse(Market.cheapestMatches(game,Collections.singleton("Steam store only")));
+    }
     @Test public void homeColorsRequireVerifiedPeriodRecordsAndPreferLongestMatch() throws Exception{
         JSONObject raw=MobileApiTest.offer("Steam","INR");
         JSONObject price=raw.getJSONObject("price").put("amountInt",5000);

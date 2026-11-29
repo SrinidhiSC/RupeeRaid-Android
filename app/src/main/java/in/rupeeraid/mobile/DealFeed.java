@@ -36,11 +36,11 @@ final class DealFeed extends BaseAdapter {
     private final Consumer<JSONObject> editAlert;
 
     DealFeed(MarketWidgets widgets,String platform,Consumer<JSONObject> open) {
-        this(widgets,platform,open,g->false,g->{});
+        this(widgets,platform,DrmFilter.saved(widgets.context),open,g->false,g->{});
     }
-    DealFeed(MarketWidgets widgets,String platform,Consumer<JSONObject> open,
+    DealFeed(MarketWidgets widgets,String platform,java.util.Set<String> drm,Consumer<JSONObject> open,
              java.util.function.Predicate<JSONObject> alertEnabled, Consumer<JSONObject> editAlert) {
-        this.drm=DrmFilter.saved(widgets.context);this.w=widgets;this.platform=platform;this.open=open;this.alertEnabled=alertEnabled;this.editAlert=editAlert;
+        this.drm=drm;this.w=widgets;this.platform=platform;this.open=open;this.alertEnabled=alertEnabled;this.editAlert=editAlert;
     }
     void add(View header) { items.add(header); }
     void addLibrary(List<JSONObject> games){

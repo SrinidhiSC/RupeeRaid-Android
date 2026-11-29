@@ -132,16 +132,18 @@ final class PriceAlerts {
                 Market.LowPeriod period=Market.lowPeriod(offer);
                 boolean low=periodQualifies(mode,period,offer);
                 String delivered=prev==null?"":Market.text(prev,"lastEvent");
-                if(prev!=null){
-                    long was=prev.getLong("amount");
-                    boolean qualifies=Arrays.asList(LOW,YEAR_LOW,QUARTER_LOW,STORE_LOW).contains(mode)?low && (!prev.optBoolean("low") || amount<was)
-                        :TARGET.equals(mode)?was>rule.getLong("target") && amount<=rule.getLong("target"):amount<was;
+                boolean initialLow=delivered.isEmpty() && low && "universal".equals(rule.optString("source"));
+                if(prev!=null || initialLow){
+                    long was=prev==null?amount:prev.getLong("amount");
+                    boolean qualifies=initialLow || (Arrays.asList(LOW,YEAR_LOW,QUARTER_LOW,STORE_LOW).contains(mode)?low && (!prev.optBoolean("low") || amount<was)
+                        :TARGET.equals(mode)?was>rule.getLong("target") && amount<=rule.getLong("target"):amount<was);
                     String key=reported+"@"+amount;
                     if(qualifies && !delivered.equals(key)){
                         JSONObject event=new JSONObject().put("id",UUID.randomUUID().toString()).put("game",rule.getJSONObject("game"))
                             .put("shop",Market.shopName(row.getKey())).put("mode",mode).put("when",now).put("seenAt",reported)
-                            .put("amount",amount).put("previous",was).put("cut",offer.optInt("cut")).put("url",Market.text(offer,"url")).put("read",false);
-                        if(prev.optLong("storeLow",-1)>=0)event.put("previousStoreLow",prev.getLong("storeLow"));
+                            .put("amount",amount).put("previous",was).put("nearLow",period==Market.LowPeriod.NEAR_ALL).put("cut",offer.optInt("cut")).put("url",Market.text(offer,"url")).put("read",false);
+                        if(prev==null)event.remove("previous");
+                        if(prev!=null && prev.optLong("storeLow",-1)>=0)event.put("previousStoreLow",prev.getLong("storeLow"));
                         inbox.put(event);events.put(event);delivered=key;
                     }
                 }
@@ -153,6 +155,7 @@ final class PriceAlerts {
     }
     private static boolean periodQualifies(String mode,Market.LowPeriod period,JSONObject offer){
         if(STORE_LOW.equals(mode))return Market.storeLow(offer);
+        if(period==Market.LowPeriod.NEAR_ALL)return LOW.equals(mode) || YEAR_LOW.equals(mode) || QUARTER_LOW.equals(mode);
         if(LOW.equals(mode))return period==Market.LowPeriod.ALL_TIME;
         if(YEAR_LOW.equals(mode))return period==Market.LowPeriod.ALL_TIME || period==Market.LowPeriod.YEAR;
         if(QUARTER_LOW.equals(mode))return period!=Market.LowPeriod.NONE;

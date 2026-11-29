@@ -51,7 +51,7 @@ final class GamePage {
         FrameLayout artwork=new FrameLayout(a);artwork.setBackground(w.shape(PANEL,14));artwork.setClipToOutline(true);
         hero.addView(artwork,new LinearLayout.LayoutParams(w.dp(104),w.dp(150)));
         cover=w.artView();artwork.addView(cover,new FrameLayout.LayoutParams(-1,-1));
-        LinearLayout head=w.column();w.pad(head,14,3,0,0);hero.addView(head,new LinearLayout.LayoutParams(0,-1,1));
+        LinearLayout head=w.column();w.pad(head,14,3,0,0);head.setMinimumHeight(w.dp(150));hero.addView(head,new LinearLayout.LayoutParams(0,-2,1));
         String type=Market.text(game,"type");
         line(head,PricingRegion.current.name().toUpperCase(Locale.ROOT)+" / "+(type.isEmpty()?"GAME":type.toUpperCase(Locale.ROOT))+" · PC",10,LILAC,true,0);
         line(head,Market.text(game,"title"),24,WHITE,true,5);
@@ -414,7 +414,7 @@ final class GamePage {
         line(content,"Price summary",20,WHITE,true,12);
         LinearLayout box=w.column();content.addView(box);
         JSONObject best=Market.best(game,platform,selectedDrm);
-        summaryRow(box,"Current best",best==null?-1:best.optLong("paise",-1),Market.text(best,"shop"),WHITE);
+        summaryRow(box,"Current best",best==null?-1:best.optLong("paise",-1),Market.text(best,"shop"),lowColor(Market.lowPeriod(best)));
         JSONObject record=loaded.get("record");
         PriceRecords records=new PriceRecords(game,record==null?null:record.optJSONObject("data"),rowsFor("lows"),rowsFor("historyAll"));
         for(int i=0;i<3;i++){

@@ -442,8 +442,8 @@ public final class MainActivity extends Activity {
     }
     private boolean handle(Intent intent){
         if(intent!=null && "in.rupeeraid.mobile.PRICE_ALERT".equals(intent.getAction()) && signedIn){
-            String id=intent.getStringExtra("alertId");setIntent(new Intent());
-            if(id!=null && !busy)openEvent(id);else {screen.go("alerts");reloadAlerts();}return true;
+            String id=intent.getStringExtra("alertId"),batch=intent.getStringExtra("alertBatch");setIntent(new Intent());
+            if(id!=null && !busy)openEvent(id);else {screen.openAlertBatch(batch);reloadAlerts();}return true;
         }
         return callback(intent);
     }
