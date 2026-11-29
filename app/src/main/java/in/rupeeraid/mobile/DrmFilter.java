@@ -40,7 +40,10 @@ final class DrmFilter {
     }
     static boolean matches(JSONObject offer,Set<String> selected){
         if(selected.isEmpty())return true;
-        if(selected.contains("Steam store only") && "Steam".equalsIgnoreCase(Market.text(offer,"shop")))return true;
+        if(selected.contains("Steam store only")){
+            if(!"Steam".equalsIgnoreCase(Market.text(offer,"shop")))return false;
+            if(selected.size()==1)return true;
+        }
         JSONArray drm=offer.optJSONArray("drm");
         if(drm!=null && drm.length()>0){
             for(int i=0;i<drm.length();i++){

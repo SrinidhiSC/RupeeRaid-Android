@@ -94,11 +94,13 @@ final class DealFeed extends BaseAdapter {
             boolean compact=w.context.getSharedPreferences("appearance",0).getBoolean("compactRows",false);
             w.pad(this,16,compact?2:4,16,compact?3:5);
             w.action(bar,w.shape(PANEL,17),()->open.accept(game));
-            w.pad(bar,8,compact?5:8,6,compact?5:8);
+            w.pad(bar,0,0,6,0);
+            bar.setClipToOutline(true);
             int width=w.context.getResources().getConfiguration().screenWidthDp;
-            art=w.artView();art.setAdjustViewBounds(true);art.setBackground(w.shape(RAISED,8));art.setClipToOutline(true);
-            int artWidth=w.dp(compact?72:Math.min(112,Math.max(84,Math.round(width*.24f))));
-            art.setMaxHeight(artWidth*2);bar.addView(art,new LayoutParams(artWidth,LayoutParams.WRAP_CONTENT));
+            art=w.artView();
+            int artWidth=w.dp(Math.min(compact?124:158,Math.round(width*(compact?.31f:.36f))));
+            bar.setMinimumHeight(Math.round(artWidth*215f/460f));
+            bar.addView(art,new LayoutParams(artWidth,LayoutParams.MATCH_PARENT));
             LinearLayout info=w.column();w.pad(info,10,5,6,5);bar.addView(info,w.flex());
             title=w.text("",15,WHITE,true);w.ellipsis(title,2);info.addView(title);
             metadata=w.text("",11,MUTED,false);w.ellipsis(metadata,1);w.pad(metadata,0,4,0,0);info.addView(metadata);

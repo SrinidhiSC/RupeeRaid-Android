@@ -195,6 +195,7 @@ final class MarketScreen {
     }
     void restore(Bundle bundle){
         restoredActivity=true;settingsOffset=bundle.getInt("settingsOffset");
+        if(bundle.containsKey("statusFilters"))statusFilters.addAll(bundle.getStringArrayList("statusFilters"));reverseListOrder=bundle.getBoolean("reverseListOrder");
         section=bundle.getString("route",startupTab());returnFromSearch=bundle.getString("searchOrigin","home");
         wishlistQuery=bundle.getString("wishlistQuery","");alertBatch=bundle.getString("alertBatch");
         if(bundle.containsKey("wishlistDrm"))wishlistDrm=new LinkedHashSet<>(bundle.getStringArrayList("wishlistDrm"));
@@ -206,7 +207,7 @@ final class MarketScreen {
     }
     void save(Bundle bundle){
         bundle.putInt("settingsOffset",settingsScroll==null?0:settingsScroll.getScrollY());
-        bundle.putString("searchOrigin",returnFromSearch);bundle.putString("wishlistQuery",wishlistQuery);bundle.putString("alertBatch",alertBatch);
+        bundle.putStringArrayList("statusFilters",new ArrayList<>(statusFilters));bundle.putBoolean("reverseListOrder",reverseListOrder);bundle.putString("searchOrigin",returnFromSearch);bundle.putString("wishlistQuery",wishlistQuery);bundle.putString("alertBatch",alertBatch);
         if(wishlistDrm!=null)bundle.putStringArrayList("wishlistDrm",new ArrayList<>(wishlistDrm));
         remember();bundle.putString("route",section);bundle.putString("sort",order);
         bundle.putString("query",query);bundle.putString("listKey",listKey);bundle.putIntArray("position",positions.get(listKey));bundle.putInt("carousel",carouselX);
@@ -555,10 +556,8 @@ final class MarketScreen {
             if(trending.isEmpty() && !any)feed.add(empty(emptyMessage(),false));
             feed.add(attribution());return feed;
         }
-        List<JSONObject> entries=scopedList()?Market.rows(a.data,listSection,Market.ALL,scopedSearch()?query:"",order,false,priceDrm)
+        List<JSONObject> entries=scopedList()?filteredRows(order,priceDrm,statusFilters,reverseListOrder)
                 :section.equals("search")?searchRows():rows(section,order);
-        if(scopedList() && !priceDrm.isEmpty())entries.removeIf(game->Market.best(game,Market.ALL,priceDrm)==null);
-        if(wishlist && !priceDrm.isEmpty())entries.removeIf(game->!Market.cheapestMatches(game,priceDrm));
         feed.add(listHeading(entries,priceDrm));
         boolean grid=listSection.equals("library") && a.getSharedPreferences("appearance",0).getBoolean("libraryGrid",true);
         if(listSection.equals("library")){
@@ -631,43 +630,76 @@ final class MarketScreen {
         all.setMinHeight(w.dp(40));all.setContentDescription("See all "+name.toLowerCase(Locale.ROOT));
         w.action(all,w.shape(BG,6),()->go(target));h.addView(all);return h;
     }
+    private final Set<String> statusFilters=new LinkedHashSet<>();
+    private boolean reverseListOrder;
+    private List<JSONObject> filteredRows(String sort,Set<String> launchers,Set<String> flags,boolean reverse){
+        String scope=scopedSearch()?returnFromSearch:section;
+        List<JSONObject> games=Market.rows(a.data,scope,Market.ALL,scopedSearch()?query:"",sort,false,launchers);
+        games.removeIf(game->{
+            JSONObject offer=Market.best(game,Market.ALL,launchers);
+            if(!launchers.isEmpty() && (offer==null || ("wishlist".equals(scope) && !Market.cheapestMatches(game,launchers))))return true;
+            Market.LowPeriod period=Market.lowPeriod(offer);
+            if(flags.contains("On sale only") && (offer==null || offer.optInt("cut")==0))return true;
+            if(flags.contains("Historical low") && period!=Market.LowPeriod.ALL_TIME && period!=Market.LowPeriod.NEAR_ALL)return true;
+            if(flags.contains("3M low") && period==Market.LowPeriod.NONE)return true;
+            JSONObject rules=a.alertState.optJSONObject("rules");
+            return flags.contains("Alerts active") && (rules==null || !rules.has(game.optString("id")));
+        });
+        if(reverse && !"Default".equals(sort))Collections.reverse(games);
+        return games;
+    }
+    private void filterCards(LinearLayout body,String label,String[] options,Set<String> selected,boolean single,Runnable refresh){
+        addText(body,label,12,MUTED,true,12);
+        List<TextView> tiles=new ArrayList<>();
+        Runnable paint=()->{
+            for(TextView tile:tiles){
+                String value=(String)tile.getTag();boolean on=selected.contains(value);
+                tile.setText(value+(on?"   ✓":""));tile.setSelected(on);tile.setTextColor(on?LILAC:WHITE);
+                tile.setBackground(w.shape(on?ACCENT_SURFACE:RAISED,10));
+            }
+        };
+        LinearLayout row=null;
+        for(int i=0;i<options.length;i++){
+            if(i%2==0){row=w.row();body.addView(row);}
+            String value=options[i];TextView tile=w.text(value,13,WHITE,true);tile.setTag(value);tiles.add(tile);
+            tile.setGravity(Gravity.CENTER_VERTICAL);w.pad(tile,12,0,6,0);tile.setMinHeight(w.dp(40));
+            LinearLayout.LayoutParams lp=w.flex();lp.setMargins(0,w.dp(4),w.dp(4),0);row.addView(tile,lp);
+            tile.setOnClickListener(v->{if(single){selected.clear();selected.add(value);}else if(!selected.remove(value))selected.add(value);
+                paint.run();refresh.run();});
+        }
+        paint.run();
+    }
     private void wishlistOptions(Set<String> priceDrm){
         android.app.Dialog dialog=new android.app.Dialog(a);
-        ScrollView scroll=new ScrollView(a);
-        LinearLayout body=w.column();body.setBackground(w.shape(PANEL,22));w.pad(body,18,10,18,18);scroll.addView(body);
+        LinearLayout sheet=w.column();sheet.setBackground(w.shape(PANEL,22));w.pad(sheet,16,10,12,12);
         View handle=new View(a);handle.setBackground(w.shape(MUTED,2));
-        LinearLayout.LayoutParams grip=new LinearLayout.LayoutParams(w.dp(32),w.dp(4));grip.gravity=Gravity.CENTER;body.addView(handle,grip);
-        LinearLayout heading=w.row();w.pad(heading,0,10,0,6);body.addView(heading);
-        heading.addView(w.text("Sort and filter",21,WHITE,true),w.flex());
+        LinearLayout.LayoutParams grip=new LinearLayout.LayoutParams(w.dp(32),w.dp(4));grip.gravity=Gravity.CENTER;sheet.addView(handle,grip);
+        LinearLayout heading=w.row();sheet.addView(heading);heading.addView(w.text("Sort & Filter",20,WHITE,true),w.flex());
         heading.addView(w.iconButton("close","Close",dialog::dismiss),square(40));
-        addText(body,"Sort by",13,MUTED,true,4);
-        final String[] pendingOrder={order};
-        RadioGroup sorts=new RadioGroup(a);body.addView(sorts);
-        for(String value:new String[]{"Default","Recently updated","Price","Discount","Title"}){
-            RadioButton option=new RadioButton(a);option.setText(value);option.setTextColor(WHITE);
-            option.setButtonTintList(android.content.res.ColorStateList.valueOf(ACCENT));
-            option.setId(View.generateViewId());option.setMinHeight(w.dp(40));sorts.addView(option);
-            option.setChecked(order.equals(value));option.setOnClickListener(v->pendingOrder[0]=value);
-        }
-        addText(body,"DRM",13,MUTED,true,12);
-        Set<String> pendingDrm=new LinkedHashSet<>(priceDrm);
-        String[] options={"Steam","Epic","GOG","Microsoft Store","DRM Free","Steam store only"};
-        for(int i=0;i<options.length;i+=2){
-            LinearLayout row=w.row();body.addView(row);
-            for(int j=i;j<Math.min(i+2,options.length);j++){
-                String label=options[j];CheckBox choice=new CheckBox(a);choice.setText(label);choice.setTextSize(13);
-                choice.setTextColor(WHITE);choice.setButtonTintList(android.content.res.ColorStateList.valueOf(ACCENT));
-                choice.setChecked(pendingDrm.contains(label));choice.setMinHeight(w.dp(42));row.addView(choice,w.flex());
-                choice.setOnCheckedChangeListener((v,on)->{if(on)pendingDrm.add(label);else pendingDrm.remove(label);});
-            }
-        }
-        LinearLayout actions=w.row();w.pad(actions,0,12,0,0);body.addView(actions);
-        actions.addView(w.button("Reset",false,()->{order=defaultSort();wishlistDrm=Collections.emptySet();dialog.dismiss();render(false);}),w.flex());
-        actions.addView(w.button("Apply",true,()->{order=pendingOrder[0];wishlistDrm=pendingDrm;dialog.dismiss();render(false);}),w.flex());
-        dialog.setContentView(scroll);dialog.show();
-        android.view.Window window=dialog.getWindow();window.setBackgroundDrawableResource(android.R.color.transparent);
-        window.setGravity(Gravity.BOTTOM);window.setLayout(-1,-2);
-        window.setWindowAnimations(android.R.style.Animation_InputMethod);
+        TextView count=w.text("",12,LILAC,true);sheet.addView(count);
+        ScrollView scroll=new ScrollView(a);sheet.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));LinearLayout body=w.column();scroll.addView(body);
+        Set<String> sort=new LinkedHashSet<>(Collections.singleton(order)),launchers=new LinkedHashSet<>(priceDrm),flags=new LinkedHashSet<>(statusFilters);
+        boolean[] reverse={reverseListOrder};
+        TextView apply=w.button("Apply",true,()->{order=sort.iterator().next();wishlistDrm=launchers;statusFilters.clear();statusFilters.addAll(flags);
+            reverseListOrder=reverse[0];dialog.dismiss();render(false);});
+        TextView direction=w.text("",12,LILAC,true);direction.setGravity(Gravity.END);body.addView(direction);
+        Runnable refresh=()->{
+            String selected=sort.iterator().next();int n=filteredRows(selected,launchers,flags,reverse[0]).size();
+            count.setText(n+(n==1?" game matches":" games match"));apply.setText("Apply · "+n+(n==1?" game":" games"));
+            direction.setText("Default".equals(selected)?"Curated":reverse[0]?"↕ Reversed":"↕ Standard order");
+        };
+        direction.setOnClickListener(v->{if(!sort.contains("Default"))reverse[0]=!reverse[0];refresh.run();});
+        filterCards(body,"Sort by",new String[]{"Default","Recently updated","Price","Discount","Title"},sort,true,refresh);
+        filterCards(body,"Deal status",new String[]{"On sale only","Historical low","3M low","Alerts active"},flags,false,refresh);
+        filterCards(body,"DRM / Launcher",new String[]{"Steam","Epic","GOG","Microsoft Store","DRM Free"},launchers,false,refresh);
+        Switch direct=new Switch(a);direct.setText("Steam store only");direct.setTextColor(WHITE);direct.setMinHeight(w.dp(44));body.addView(direct);
+        direct.setChecked(launchers.contains("Steam store only"));direct.setOnCheckedChangeListener((v,on)->{
+            if(on)launchers.add("Steam store only");else launchers.remove("Steam store only");refresh.run();});
+        LinearLayout actions=w.row();w.pad(actions,0,10,0,0);sheet.addView(actions);
+        actions.addView(w.button("Reset",false,()->{order=defaultSort();wishlistDrm=Collections.emptySet();statusFilters.clear();reverseListOrder=false;dialog.dismiss();render(false);}),w.flex());actions.addView(apply,w.flex());
+        refresh.run();dialog.setContentView(sheet);android.view.Window window=dialog.getWindow();window.setBackgroundDrawableResource(android.R.color.transparent);
+        window.setGravity(Gravity.BOTTOM);window.setWindowAnimations(android.R.style.Animation_InputMethod);dialog.show();
+        window.setLayout(-1,Math.min(w.dp(650),(int)(a.getResources().getDisplayMetrics().heightPixels*.86)));
     }
     private LinearLayout listHeading(List<JSONObject> entries,Set<String> priceDrm){
         int count=entries.size();
