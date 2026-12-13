@@ -1,0 +1,106 @@
+name: Deploy RupeeRaid staging
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rupeeraid-staging-deploy
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 30
+    env:
+      WRANGLER_SEND_METRICS: "false"
+      UPDATE_ORIGIN: https://rupeeraid-updates-staging.rupeeraid-api.workers.dev
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - name: Check configuration
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ITAD_CLIENT_ID: ${{ vars.ITAD_CLIENT_ID }}
+          ITAD_PILOT_USERNAMES: ${{ vars.ITAD_PILOT_USERNAMES }}
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
+        run: |
+          for name in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN ITAD_CLIENT_ID ITAD_PILOT_USERNAMES KEYSTORE STORE_PASS KEY_ALIAS; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing staging configuration: $name"
+              exit 1
+            fi
+          done
+          echo "BUILD_NUMBER=$((40 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+      - name: Test Worker
+        working-directory: server
+        run: |
+          npm ci
+          npm run check
+          npm test
+      - name: Prepare Android SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
+      - name: Test and build Android
+        env:
+          ISTHEREANYDEAL_CLIENT_ID: ${{ vars.ITAD_CLIENT_ID }}
+        run: |
+          bash ./gradlew :app:testDebugUnitTest
+          bash ./gradlew -PrupeeRaidStagingProxy=true -PrupeeRaidVersionCode="$BUILD_NUMBER" :app:assembleRelease
+      - name: Sign and package Android update
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
+        run: |
+          umask 077
+          signing_key=$(mktemp "$RUNNER_TEMP/rupeeraid.XXXXXX")
+          trap 'rm -f -- "$signing_key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$signing_key"
+          export KEY_PASS="${KEY_PASS:-$STORE_PASS}"
+          signer="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          signed="$RUNNER_TEMP/rupeeraid.apk"
+          "$signer" sign --ks "$signing_key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --v4-signing-enabled false --out "$signed" app/build/outputs/apk/release/app-release-unsigned.apk
+          "$signer" verify --print-certs "$signed" | grep -E 'certificate SHA-256 digest: 3d1d800f35127078b492fbcf05c2c9736e1510a8d5db27cf25b5f9d9203e4a46$'
+          cd server
+          node scripts/package-update.mjs "$signed" "$ANDROID_HOME/build-tools/37.0.0/aapt2" "$BUILD_NUMBER"
+      - name: Deploy and verify staging
+        working-directory: server
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ITAD_PILOT_USERNAMES: ${{ vars.ITAD_PILOT_USERNAMES }}
+        run: |
+          published=$(curl --fail --silent --show-error --max-time 20 "$UPDATE_ORIGIN/latest.json")
+          current=$(jq --exit-status '.versionCode | numbers' <<< "$published")
+          if [ "$current" -gt "$BUILD_NUMBER" ]; then
+            echo "::error::The update channel already has a newer build"
+            exit 1
+          fi
+          npx wrangler deploy --keep-vars --var "ITAD_PILOT_USERNAMES:$ITAD_PILOT_USERNAMES"
+          npx wrangler deploy --config wrangler.updates.jsonc
+          for attempt in {1..6}; do
+            if curl --fail --silent --show-error --max-time 20 "$UPDATE_ORIGIN/latest.json" | cmp - updates-assets/latest.json &&
+                curl --fail --silent --show-error --max-time 30 "$UPDATE_ORIGIN/rupeeraid-$BUILD_NUMBER.apk" | cmp - "updates-assets/rupeeraid-$BUILD_NUMBER.apk"; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1

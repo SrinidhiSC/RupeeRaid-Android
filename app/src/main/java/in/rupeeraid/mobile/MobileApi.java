@@ -17,17 +17,26 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
-/** All traffic goes directly to ITAD. Credentials and private cache use Android Keystore. */
+/** ITAD account access and catalog pricing. Credentials and private cache use Android Keystore. */
 final class MobileApi {
     static final String REDIRECT = "in.rupeeraid.mobile://signin";
     static final String OLD_SCOPE = "user_info wait_read wait_write coll_read ignored_read";
     static final String SCOPE = OLD_SCOPE + " coll_write ignored_write";
     private static final String API = "https://api.isthereanydeal.com";
+    private static final String STAGING_HOST = "rupeeraid-api-staging.rupeeraid-api.workers.dev";
+    private static final String STAGING_API = "https://"+STAGING_HOST;
+    private static final Set<String> PROXY_GET = new HashSet<>(Arrays.asList(
+            "/v1/games/search", "/v1/games/info/v2", "/v1/stats/waitlist/v1",
+            "/v1/games/history/v2", "/v1/games/bundles/v2", "/v1/games/giveaways/v1"));
+    private static final Set<String> PROXY_POST = new HashSet<>(Arrays.asList(
+            "/v1/games/prices", "/v1/games/storelow/v2", "/v1/games/historylow/v1", "/v1/games/subs/v1",
+            "/v1/lookup/id/shop/61/v1", "/v1/lookup/shop/61/id/v1",
+            "/v1/lookup/shop/35/id/v1", "/v1/lookup/shop/16/id/v1"));
     private static final String TOKEN = "https://isthereanydeal.com/oauth/token/";
     private static final int WINDOW = 300, BATCH = 200;
     static final int CACHE_SECONDS = 3600;
     void beginRefresh() throws Exception { store.write("cacheGeneration",UUID.randomUUID().toString()); }
-    String generation() { return "regional-offers-v2:"+store.read("cacheGeneration"); }
+    String generation() { return (stagingProxy?"staging-proxy-v2:":"regional-offers-v2:")+store.read("cacheGeneration"); }
     static boolean fresh(long saved,long time) {
         return saved>0 && time>=saved && time-saved<CACHE_SECONDS;
     }
@@ -41,7 +50,11 @@ final class MobileApi {
     }
     static class Failure extends IOException {
         final int status, retry;
-        Failure(int status,int retry,String message) { super(message);this.status=status;this.retry=retry; }
+        final boolean proxy;
+        Failure(int status,int retry,String message) {this(status,retry,message,false);}
+        Failure(int status,int retry,String message,boolean proxy) {
+            super(message);this.status=status;this.retry=retry;this.proxy=proxy;
+        }
     }
     static final class Consent extends Failure {
         final String scope;
@@ -50,8 +63,12 @@ final class MobileApi {
     private final Storage store;
     private final Transport transport;
     private final String clientId;
+    private final boolean stagingProxy;
     private final String regionScope = PricingRegion.current.prefix();
-    MobileApi(Storage store,String clientId,Transport transport) {this.store=store;this.clientId=clientId;this.transport=transport;}
+    MobileApi(Storage store,String clientId,Transport transport) {this(store,clientId,transport,BuildConfig.ITAD_STAGING_PROXY);}
+    MobileApi(Storage store,String clientId,Transport transport,boolean stagingProxy) {
+        this.store=store;this.clientId=clientId;this.transport=transport;this.stagingProxy=stagingProxy;
+    }
     private static long now(){return System.currentTimeMillis()/1000;}
     private JSONObject saved(String name) throws Exception {
         String raw=store.read(name);return raw.isEmpty()?new JSONObject():new JSONObject(raw);
@@ -65,7 +82,10 @@ final class MobileApi {
     }
     static Object send(String url,String method,String header,String credential,String format,String body) throws Exception {
         URI uri = new URI(url);
-        if(!"https".equals(uri.getScheme()) || !Arrays.asList("api.isthereanydeal.com","isthereanydeal.com").contains(uri.getHost()))
+        boolean proxy=STAGING_HOST.equals(uri.getHost());
+        if(!"https".equals(uri.getScheme()) || uri.getPort()!=-1 || uri.getRawUserInfo()!=null
+                || !(proxy ? proxyAllows(method,uri.getRawPath()) && "Authorization".equals(header) && BuildConfig.ITAD_STAGING_PROXY
+                        : Arrays.asList("api.isthereanydeal.com","isthereanydeal.com").contains(uri.getHost())))
             throw new IOException("Invalid IsThereAnyDeal endpoint.");
         HttpURLConnection c=(HttpURLConnection)uri.toURL().openConnection();
         try {
@@ -79,13 +99,14 @@ final class MobileApi {
                 try(OutputStream out=c.getOutputStream()){out.write(bytes);}
             }
             int status=c.getResponseCode();
-            if(status==429)throw new Failure(429,retry(c.getHeaderField("Retry-After")),"IsThereAnyDeal's rate limit was reached.");
+            if(status==429)throw new Failure(429,retry(c.getHeaderField("Retry-After")),
+                    proxy?"RupeeRaid staging is rate limited. Try again later.":"IsThereAnyDeal's rate limit was reached.");
             if("ITAD-API-Key".equals(header) && (status==401 || status==403))
                 throw new Failure(403,0,"IsThereAnyDeal declined this personal pricing key.");
             if(status==401 || (url.equals(TOKEN) && status==400))
                 throw new Failure(401,0,"IsThereAnyDeal declined authorization. Sign in again.");
-            if(status==403)throw new Failure(403,0,"IsThereAnyDeal has not granted access to this feature.");
-            if(status<200 || status>=300)throw new Failure(status,0,"IsThereAnyDeal returned HTTP "+status+".");
+            if(status==403)throw new Failure(403,0,proxy?"This ITAD account does not have staging access.":"IsThereAnyDeal has not granted access to this feature.");
+            if(status<200 || status>=300)throw new Failure(status,0,(proxy?"RupeeRaid staging":"IsThereAnyDeal")+" returned HTTP "+status+".");
             if(status==204)return new JSONObject();
             try(InputStream stream=c.getInputStream();BufferedReader reader=new BufferedReader(new InputStreamReader(stream,StandardCharsets.UTF_8))){
                 StringBuilder raw=new StringBuilder();char[] buf=new char[8192];int n;
@@ -97,26 +118,35 @@ final class MobileApi {
     }
     private static final Object QUOTA_LOCK = new Object();
     private Object request(String url,String method,String header,String credential,String format,String body) throws Exception {
+        boolean proxy=url.startsWith(STAGING_API+"/");
+        String cooldown=proxy?"proxyAfter":"after";
         // Reserve before sending, including failed requests. Reopening the app retains the budget.
         synchronized(QUOTA_LOCK) {
             if (!regionScope.equals(PricingRegion.current.prefix())) throw new IOException("Pricing region changed");
-            JSONObject quota=saved("quota");long time=now(),after=quota.optLong("after");
-            if(after>time)throw new Failure(429,(int)(after-time),"Waiting for IsThereAnyDeal's retry window.");
+            JSONObject quota=saved("quota");long time=now(),after=quota.optLong(cooldown);
+            if(after>time)throw new Failure(429,(int)(after-time),
+                    proxy?"Catalog prices will retry shortly.":"Waiting for IsThereAnyDeal's retry window.",proxy);
             {
-                String ledger="ITAD-API-Key".equals(header)?"keyCalls":"calls";
+                String ledger=proxy?"proxyCalls":"ITAD-API-Key".equals(header)?"keyCalls":"calls";
                 JSONArray old=quota.optJSONArray(ledger),active=new JSONArray();
                 if(old!=null)for(int i=0;i<old.length();i++)if(old.getLong(i)>time-WINDOW)active.put(old.getLong(i));
-                if(active.length()>=100)throw new Failure(429,(int)Math.max(1,active.getLong(0)+WINDOW-time),"The five-minute request budget is in use.");
+                if(active.length()>=100)throw new Failure(429,(int)Math.max(1,active.getLong(0)+WINDOW-time),
+                        "The five-minute request budget is in use.",proxy);
                 active.put(time);quota.put(ledger,active);store.write("quota",quota.toString());
             }
         }
         try{return transport.request(url,method,header,credential,format,body);}
         catch(Failure e){
             if(e.status==429)synchronized(QUOTA_LOCK){
-                JSONObject quota=saved("quota");quota.put("after",Math.max(quota.optLong("after"),now()+e.retry));store.write("quota",quota.toString());
+                JSONObject quota=saved("quota");quota.put(cooldown,Math.max(quota.optLong(cooldown),now()+e.retry));store.write("quota",quota.toString());
             }
+            if(proxy && e.status==429)throw new Failure(429,e.retry,e.getMessage(),true);
             throw e;
         }
+    }
+    long cooldownUntil(boolean proxy) {
+        try{return saved("quota").optLong(proxy?"proxyAfter":"after");}
+        catch(Exception ignored){return 0;}
     }
     private JSONObject token(String params,String previousRefresh,String fallbackScope) throws Exception {
         JSONObject result=(JSONObject)request(TOKEN,"POST","","","application/x-www-form-urlencoded",
@@ -175,19 +205,39 @@ final class MobileApi {
         return "Bearer "+token.getString("access_token");
     }
     private Object account(String path,String method,String body) throws Exception {
+        return oauthRequest(API+path,method,body);
+    }
+    private Object oauthRequest(String url,String method,String body) throws Exception {
         String credential=bearer("");
-        try{return request(API+path,method,"Authorization",credential,"application/json",body);}
+        try{return request(url,method,"Authorization",credential,"application/json",body);}
         catch(Failure failure){
             if(failure.status!=401)throw failure;
-            return request(API+path,method,"Authorization",bearer(credential),"application/json",body);
+            return request(url,method,"Authorization",bearer(credential),"application/json",body);
         }
     }
+    private static boolean proxyAllows(String method,String path) {
+        return ("GET".equals(method) && PROXY_GET.contains(path))
+                || ("POST".equals(method) && PROXY_POST.contains(path));
+    }
     private Object pricing(String path,String method,String key,String body) throws Exception {
+        if(stagingProxy){
+            int queryStart=path.indexOf('?');
+            String endpoint=queryStart<0?path:path.substring(0,queryStart);
+            String query=queryStart<0?"":path.substring(queryStart);
+            if(endpoint.equals("/games/search/v1"))endpoint="/games/search";
+            else if(endpoint.equals("/games/prices/v3"))endpoint="/games/prices";
+            String route="/v1"+endpoint;
+            if(!proxyAllows(method,route))throw new Failure(404,0,"RupeeRaid staging does not support this catalog operation.");
+            return oauthRequest(STAGING_API+route+query,method,body);
+        }
         return request(API+path,method,"ITAD-API-Key",key,"application/json",body);
     }
+    private String pricingKey(){return stagingProxy?"":store.read("personalKey");}
+    boolean hasCatalogAccess(){return stagingProxy || !pricingKey().isEmpty();}
     Object gameData(String path,String method,String body) throws Exception {
-        String key=store.read("personalKey");
-        if(key.isEmpty())throw new Failure(428,0,"Add your personal IsThereAnyDeal API key in Account to load this section.");
+        String key=pricingKey();
+        if(key.isEmpty() && !stagingProxy)
+            throw new Failure(428,0,"Add your personal IsThereAnyDeal API key in Account to load this section.");
         return pricing(path,method,key,body);
     }
     PricingRegion resolveRegion(String country) throws Exception {
@@ -201,6 +251,7 @@ final class MobileApi {
         throw new Failure(422, 0, "ITAD has no regional price for this country right now.");
     }
     void setKey(String key) throws Exception {
+        if(stagingProxy && !key.isEmpty())throw new Failure(400,0,"RupeeRaid staging uses server-side pricing.");
         if(key.isEmpty())store.remove("personalKey");
         else {
             if(key.length()>1024 || !key.matches("[!-~]+"))throw new Failure(400,0,"Enter a valid personal pricing key.");
@@ -399,8 +450,8 @@ final class MobileApi {
     }
 
     JSONObject detailPrices(JSONObject game) throws Exception {
-        String key = store.read("personalKey");
-        if (key.isEmpty()) return game;
+        String key = pricingKey();
+        if (key.isEmpty() && !stagingProxy) return game;
         String id = game.getString("id");
         JSONObject book = saved("quotes");
         try {
@@ -430,7 +481,8 @@ final class MobileApi {
     }
 
     JSONObject dashboard() throws Exception {
-        String key = store.read("personalKey");
+        String key = pricingKey();
+        boolean catalogQuotes=stagingProxy || !key.isEmpty();
         JSONObject lists = accountLists();
         JSONObject amounts = new JSONObject();
         List<String> priced = Arrays.asList("wishlist","deals","trending","lows","best","free");
@@ -438,8 +490,9 @@ final class MobileApi {
         for (String section : priced) collect(titles,lists.getJSONArray(section));
         String warning = "";
         int retryAfter = 0;
+        boolean proxyRetry=false;
         try {
-            if (key.isEmpty()) {
+            if (!catalogQuotes) {
                 amounts = listPrices(lists.getJSONArray("wishlist"),true,CACHE_SECONDS);
             } else {
                 JSONObject book = saved("quotes");
@@ -449,7 +502,11 @@ final class MobileApi {
         } catch (IOException ex) {
             if (ex instanceof Failure && ((Failure)ex).status == 401) throw ex;
             warning = ex instanceof Failure ? ex.getMessage() : "The store price check was interrupted.";
-            if (ex instanceof Failure) retryAfter = ((Failure)ex).retry;
+            if (ex instanceof Failure){
+                Failure failure=(Failure)ex;
+                retryAfter=failure.retry;
+                proxyRetry=failure.proxy;
+            }
             // Keep dated same-account observations during outages. Expired offers are hidden by Market.
             JSONObject previous = saved("snapshot");
             if (previous.optLong("schema")==2) {
@@ -467,12 +524,14 @@ final class MobileApi {
                 JSONArray existing=amounts.optJSONArray(g.getString("id"));
                 boolean verified=false;
                 for(JSONObject row:Market.objects(existing))if(row.has("paise") && Market.pcOffer(row) && Market.active(row,now())){verified=true;break;}
-                if(key.isEmpty() || !verified)addOffer(amounts,g);
+                if(!catalogQuotes || !verified)addOffer(amounts,g);
             }
         }
         JSONObject result = new JSONObject().put("name",Market.accountName(lists)).put("schema",2)
-                .put("saved",key.isEmpty()?lists.getLong("saved"):now()).put("personal",!key.isEmpty())
+                .put("saved",catalogQuotes?now():lists.getLong("saved")).put("personal",catalogQuotes)
                 .put("warning",warning).put("retryAfter",retryAfter);
+        if(stagingProxy)result.put("stagingProxy",2);
+        if(proxyRetry)result.put("proxyRetry",true);
         for (String section : Arrays.asList("wishlist","deals","trending","lows","best","free","library","ignored")) {
             result.put(section,games(lists.getJSONArray(section),amounts));
         }
@@ -480,8 +539,8 @@ final class MobileApi {
     }
 
     JSONArray search(String query) throws Exception {
-        String key = store.read("personalKey");
-        if (key.isEmpty()) throw new Failure(403,0,"Add a personal key in Account to search the full catalog.");
+        String key = pricingKey();
+        if (key.isEmpty() && !stagingProxy) throw new Failure(403,0,"Add a personal key in Account to search the full catalog.");
         JSONObject cached = saved("searchCache");
         String term=TitleIndex.words(query);
         if(term.length()<2)return new JSONArray();
@@ -515,7 +574,11 @@ final class MobileApi {
         for(int shop:new int[]{61,35,16}){
             if(pending.isEmpty())break;
             JSONObject mapped;
-            try{mapped=(JSONObject)pricing("/lookup/shop/"+shop+"/id/v1","POST",key,new JSONArray(pending).toString());}
+            try{
+                String path="/lookup/shop/"+shop+"/id/v1";
+                String body=new JSONArray(pending).toString();
+                mapped=(JSONObject)pricing(path,"POST",key,body);
+            }
             catch(IOException unavailable){
                 if(confirmed.isEmpty())throw unavailable;
                 break;
@@ -530,7 +593,8 @@ final class MobileApi {
         return result;
     }
 
-    JSONArray priceCatalog(JSONArray found,String key) throws Exception {
+    JSONArray priceCatalog(JSONArray found) throws Exception {return priceCatalog(found,pricingKey());}
+    private JSONArray priceCatalog(JSONArray found,String key) throws Exception {
         Map<String,JSONObject> titles=new LinkedHashMap<>();
         collect(titles,found);
         JSONObject book=saved("quotes"),prices=new JSONObject();
@@ -571,8 +635,8 @@ final class MobileApi {
         List<String> ids=new ArrayList<>();rules.keys().forEachRemaining(ids::add);
         JSONObject result=new JSONObject();
         if(ids.isEmpty())return result;
-        String key=store.read("personalKey");
-        if(!key.isEmpty()){
+        String key=pricingKey();
+        if(stagingProxy || !key.isEmpty()){
             JSONObject book=saved("quotes");quotes(ids,key,book,WINDOW);
             for(String id:ids)result.put(id,consistentLows(book.getJSONObject(id).getJSONArray("items")));
             return result;

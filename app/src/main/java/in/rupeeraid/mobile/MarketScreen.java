@@ -82,7 +82,7 @@ final class MarketScreen {
         revision++;typing.removeCallbacks(localTask);typing.removeCallbacks(remoteTask);
         if(!searching())return;
         typing.postDelayed(localTask,35);
-        if(!scopedSearch() && a.personal && TitleIndex.words(query).length()>=2 && !query.trim().equalsIgnoreCase(catalogQuery)){
+        if(!scopedSearch() && a.catalogAvailable() && TitleIndex.words(query).length()>=2 && !query.trim().equalsIgnoreCase(catalogQuery)){
             searchStatus="Searching the PC catalog…";
             typing.postDelayed(remoteTask,Math.max(700,nextLookup-android.os.SystemClock.uptimeMillis()));
         }else searchStatus="";
@@ -97,12 +97,12 @@ final class MarketScreen {
         });
     }
     private void lookup(){
-        if(!searching() || scopedSearch() || !a.personal || lookupRunning)return;
+        if(!searching() || scopedSearch() || !a.catalogAvailable() || lookupRunning)return;
         String term=query.trim();
         if(TitleIndex.words(term).length()<2 || term.equalsIgnoreCase(attempted))return;
-        if(a.backoff>MainActivity.now()){
+        if(a.catalogRetryAt()>MainActivity.now()){
             searchStatus="Catalog cooling down · showing saved matches";updateSearchList();
-            typing.postDelayed(remoteTask,1000*(a.backoff-MainActivity.now()+1));return;
+            typing.postDelayed(remoteTask,1000*(a.catalogRetryAt()-MainActivity.now()+1));return;
         }
         long generation=revision;lookupRunning=true;attempted=term;status();
         a.onlineSearch(term,()->generation==revision,(hits,error)->{
@@ -111,9 +111,9 @@ final class MarketScreen {
             if(generation!=revision){attempted="";queueSearch();return;}
             catalogQuery=hits==null?"":term;catalogResults=hits==null?new JSONArray():hits;
             searchStatus=error;updateSearchList();
-            if(hits==null && a.backoff>MainActivity.now()){
+            if(hits==null && a.catalogRetryAt()>MainActivity.now()){
                 attempted="";
-                typing.postDelayed(remoteTask,1000*(a.backoff-MainActivity.now()+1));
+                typing.postDelayed(remoteTask,1000*(a.catalogRetryAt()-MainActivity.now()+1));
             }
         });
     }
@@ -274,7 +274,7 @@ final class MarketScreen {
         if(settingsScroll!=null){settingsOffset="settings".equals(section)?settingsScroll.getScrollY():0;settingsScroll=null;}
         remember();shelf=null;list=null;refreshAction=null;stage.removeAllViews();
         int intro=a.accountPrefs().getInt("introStep",0);
-        boolean keyStep=a.signedIn && !a.personal && intro==1;
+        boolean keyStep=a.signedIn && !a.catalogAvailable() && intro==1;
         setupKey=null;
         String mode=!a.signedIn || keyStep?"welcome":selected!=null?"game":section.equals("settings")?"settings":selected==null && section.equals("search")?"search":"browse";
         header.setVisibility(mode.equals("welcome")?View.GONE:View.VISIBLE);
@@ -311,7 +311,7 @@ final class MarketScreen {
         if(mode.equals("search")){
             FrameLayout back=w.iconButton("back","Back",this::back);header.addView(back,square(46));
             search=new EditText(a);search.setSingleLine();search.setTextColor(WHITE);search.setTextSize(16);
-            search.setHint(scopedSearch()?"Search "+title(returnFromSearch).toLowerCase(Locale.ROOT):a.personal?"Search games":"Search your games and deals");search.setHintTextColor(MUTED);
+            search.setHint(scopedSearch()?"Search "+title(returnFromSearch).toLowerCase(Locale.ROOT):a.catalogAvailable()?"Search games":"Search your games and deals");search.setHintTextColor(MUTED);
             search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);search.setBackground(w.shape(PANEL,7));w.pad(search,12,0,10,0);
             search.setText(query);search.setSelection(search.length());
             header.addView(search,new LinearLayout.LayoutParams(0,w.dp(40),1));
@@ -579,7 +579,7 @@ final class MarketScreen {
             String label=universal==null?"Set one alert for all wishlist games":"Wishlist-wide alert  ·  "+AlertJob.label(universal.optString("mode"));
             feed.add(insetButton(label,()->AlertEditor.openUniversal(a)));
         }
-        if(section.equals("search") && !scopedSearch() && !a.personal && query.trim().length()>=2)
+        if(section.equals("search") && !scopedSearch() && !a.catalogAvailable() && query.trim().length()>=2)
             feed.add(insetButton("Enable full catalog with a personal key",a::editKey));
         if(section.equals("ignored")){
             String other=section.equals("library")?"ignored":"library";
@@ -1040,7 +1040,7 @@ final class MarketScreen {
 
         LinearLayout prices=settingsGroup(page,"Account & pricing key");
         detailRow(prices,"Reconnect IsThereAnyDeal","","Reconnect your linked account.",WHITE,a::permissionDialog);
-        detailRow(prices,a.personal?"Replace personal key":"Add personal API key",a.personal?"Active":"",
+        if(!BuildConfig.ITAD_STAGING_PROXY)detailRow(prices,a.personal?"Replace personal key":"Add personal API key",a.personal?"Active":"",
                 a.personal?"Personal pricing key saved on this device.":"Unlock catalog search and store prices.",WHITE,a::editKey);
         LinearLayout danger=w.column();
         GradientDrawable dangerFill=w.shape(0xff190e12,14);dangerFill.setStroke(w.dp(1),0xff542030);

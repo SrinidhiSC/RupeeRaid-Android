@@ -3,6 +3,7 @@ package in.rupeeraid.mobile;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -32,6 +33,7 @@ public final class MainActivity extends Activity {
     JSONObject data=new JSONObject(),alertState=new JSONObject();
     String note="";
     boolean signedIn,personal,busy,ready;
+    boolean catalogAvailable(){return personal || BuildConfig.ITAD_STAGING_PROXY;}
     boolean manualSync,loadingFirstFeed,storageUnavailable;
     android.content.SharedPreferences accountPrefs(){return getSharedPreferences("MainActivity",MODE_PRIVATE);}
     long backoff;
@@ -72,7 +74,7 @@ public final class MainActivity extends Activity {
             boolean session,key;
             try{
                 session=!vault.read("oauth").isEmpty();
-                key=session && !vault.read("personalKey").isEmpty();
+                key=session && !BuildConfig.ITAD_STAGING_PROXY && !vault.read("personalKey").isEmpty();
             }catch(Vault.CredentialUnavailable unavailable){
                 runOnUiThread(()->{
                     if(isDestroyed())return;
@@ -83,13 +85,15 @@ public final class MainActivity extends Activity {
             JSONObject cached=new JSONObject();
             if(session)try{cached=MobileApi.restoreSnapshot(vault.read("snapshot"));}catch(Exception ignored){}
             final JSONObject snapshot=cached,alerts=session?readAlerts():new JSONObject();
+            final long accountRetry=BuildConfig.ITAD_STAGING_PROXY?api.cooldownUntil(false):accountPrefs().getLong("backoff",0);
+            final long catalogRetry=BuildConfig.ITAD_STAGING_PROXY?api.cooldownUntil(true):accountRetry;
             if(session)AlertJob.schedule(this,alerts.has("universal") || alerts.optJSONObject("rules")!=null && alerts.optJSONObject("rules").length()>0);
             runOnUiThread(()->{
                 if(isDestroyed())return;
                 data=snapshot;alertState=alerts;signedIn=session;personal=key;ready=true;
                 if(key && accountPrefs().getInt("introStep",0)==1)
                     accountPrefs().edit().putInt("introStep",2).apply();
-                backoff=accountPrefs().getLong("backoff",0);
+                backoff=accountRetry;catalogBackoff=catalogRetry;
                 screen.render(false);
                 if(!handle(getIntent()) && signedIn){
                     refreshIfExpired();
@@ -112,13 +116,15 @@ public final class MainActivity extends Activity {
         params.preferredRefreshRate=highest;getWindow().setAttributes(params);
     }
     @Override protected void onNewIntent(Intent intent) {super.onNewIntent(intent);setIntent(intent);if(ready && !storageUnavailable)handle(intent);}
-    @Override protected void onStart() {super.onStart();screen.resumeSearch();handler.post(tick);if(ready && signedIn){reloadAlerts();refreshIfExpired();}}
+    @Override protected void onStart() {super.onStart();UpdateJob.schedule(this);UpdateJob.checkOnOpen(getApplicationContext());screen.resumeSearch();handler.post(tick);if(ready && signedIn){reloadAlerts();refreshIfExpired();}}
     @Override protected void onStop() {screen.pauseSearch();handler.removeCallbacks(tick);super.onStop();}
     @Override protected void onDestroy(){screen.dispose();super.onDestroy();}
     @Override protected void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);screen.save(b);}
     @Override public void onBackPressed(){if(!screen.back())super.onBackPressed();}
 
     static long now(){return System.currentTimeMillis()/1000;}
+    private long catalogBackoff;
+    long catalogRetryAt(){return BuildConfig.ITAD_STAGING_PROXY?catalogBackoff:backoff;}
     long remaining(){return Math.max(0,backoff-now());}
     static boolean providerPage(Uri uri){
         String host=uri.getHost();
@@ -131,29 +137,86 @@ public final class MainActivity extends Activity {
         catch(ActivityNotFoundException e){notice("Install a browser to open this link.");}
     }
     void notice(String message){note=message;screen.status();}
+    private boolean downloadingUpdate;
+    private java.io.File pendingUpdate;
+    private static final int ALLOW_UPDATE_INSTALL=337;
+
     void checkForUpdates(){
+        if(downloadingUpdate)return;
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("App updates")
-                .setMessage("Checking GitHub for a newer release…").setNegativeButton("Close",null).show();
-        io.execute(()->{
-            String message;String available=null;
-            try{
-                String tag=AppUpdate.latestTag();
-                if(AppUpdate.compare(tag,BuildConfig.VERSION_NAME)>0){
-                    available=tag;message="RupeeRaid "+tag+" is available. Installed version: "+BuildConfig.VERSION_NAME+".";
-                }else message="You’re up to date. Installed version: "+BuildConfig.VERSION_NAME+".";
-            }catch(java.io.IOException error){
-                message=error.getClass()==java.io.IOException.class && error.getMessage()!=null?error.getMessage():"Couldn’t reach GitHub. Check your connection and try again.";
-            }catch(Exception error){message="Couldn’t read the GitHub release version. Try again later.";}
-            final String result=message,tag=available;
+                .setMessage("Checking for a newer RupeeRaid build…").setNegativeButton("Close",null).show();
+        UpdateJob.IO.execute(()->{
+            AppUpdate.Release release;
+            try{release=AppUpdate.latest();}
+            catch(Exception unavailable){release=null;}
+            AppUpdate.Release latest=release;
             runOnUiThread(()->{
                 if(isFinishing() || isDestroyed() || !dialog.isShowing())return;
-                if(tag==null){dialog.setMessage(result);return;}
+                if(latest==null){dialog.setMessage("Couldn’t check for updates. Try again later.");return;}
+                if(!latest.isNewerThan(BuildConfig.VERSION_CODE)){
+                    dialog.setMessage("You’re up to date. Installed build "+BuildConfig.VERSION_CODE+".");
+                    return;
+                }
                 dialog.dismiss();
-                new AlertDialog.Builder(this).setTitle("Update available").setMessage(result)
-                        .setNegativeButton("Later",null).setPositiveButton("View release",(d,i)->open(Uri.parse(AppUpdate.RELEASES+"/tag/"+tag))).show();
+                new AlertDialog.Builder(this).setTitle("Update available").setMessage("RupeeRaid "+latest.description())
+                        .setNegativeButton("Later",null).setPositiveButton("Download",(d,i)->downloadUpdate(latest)).show();
             });
         });
     }
+
+    private void downloadUpdate(AppUpdate.Release release){
+        if(downloadingUpdate)return;
+        downloadingUpdate=true;
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Downloading RupeeRaid")
+                .setMessage("Downloading and verifying the update…").setCancelable(false).show();
+        Context app=getApplicationContext();
+        UpdateJob.IO.execute(()->{
+            java.io.File verified;
+            try{verified=AppUpdate.download(app,release);}
+            catch(Exception failure){verified=null;}
+            java.io.File result=verified;
+            runOnUiThread(()->{
+                downloadingUpdate=false;
+                if(isFinishing() || isDestroyed())return;
+                dialog.dismiss();
+                if(result==null){
+                    new AlertDialog.Builder(this).setTitle("Update unavailable")
+                            .setMessage("The download or verification failed. Check for updates and try again.")
+                            .setPositiveButton("OK",null).show();
+                    return;
+                }
+                pendingUpdate=result;
+                installUpdate();
+            });
+        });
+    }
+
+    private void installUpdate(){
+        if(pendingUpdate==null || !pendingUpdate.isFile())return;
+        try {
+            if(!getPackageManager().canRequestPackageInstalls()){
+                new AlertDialog.Builder(this).setTitle("Allow RupeeRaid to install updates")
+                        .setMessage("Enable Allow from this source in Android settings. Android will then ask you to confirm the installation.")
+                        .setNegativeButton("Later",null).setPositiveButton("Open settings",(d,i)->{
+                            try {
+                                startActivityForResult(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:"+getPackageName())),ALLOW_UPDATE_INSTALL);
+                            }catch(ActivityNotFoundException unavailable){notice("Android could not open install settings.");}
+                        }).show();
+                return;
+            }
+            Uri uri=androidx.core.content.FileProvider.getUriForFile(this,getPackageName()+".updates",pendingUpdate);
+            startActivity(new Intent(Intent.ACTION_INSTALL_PACKAGE,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        }catch(ActivityNotFoundException | SecurityException unavailable){
+            notice("Android could not open the installer.");
+        }
+    }
+
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request==ALLOW_UPDATE_INSTALL && getPackageManager().canRequestPackageInstalls())installUpdate();
+    }
+
     private interface Work {JSONObject execute() throws Exception;}
     private void run(Work work,Consumer<JSONObject> done){
         if(busy)return;
@@ -171,7 +234,7 @@ public final class MainActivity extends Activity {
                 if(e instanceof MobileApi.Failure){
                     MobileApi.Failure failure=(MobileApi.Failure)e;
                     note=failure.getMessage();
-                    if(failure.retry>0)pause(failure.retry);
+                    if(failure.retry>0)pause(failure.retry,failure.proxy);
                     if(failure.status==401 && signedIn){note="Your session needs attention. Reconnect IsThereAnyDeal in Account. Your saved lists are available.";}
                     if(failure instanceof MobileApi.Consent && signedIn)permissionDialog(((MobileApi.Consent)failure).scope);
                     if(failure.status==409 && signedIn && !vault.read("nextSession").isEmpty())switchSessionDialog();
@@ -180,13 +243,18 @@ public final class MainActivity extends Activity {
             });}
         });
     }
-    private void pause(int seconds){backoff=now()+seconds;accountPrefs().edit().putLong("backoff",backoff).apply();}
+    private void pause(int seconds,boolean proxy){
+        long until=now()+seconds;
+        if(proxy){catalogBackoff=Math.max(catalogBackoff,until);return;}
+        backoff=Math.max(backoff,until);
+        accountPrefs().edit().putLong("backoff",backoff).apply();
+    }
     private void resumeCallback(){if(!busy && deferred!=null){Intent next=deferred;deferred=null;callback(next);}}
     void refreshIfExpired(){
         if(!signedIn || busy || remaining()>0 || now()-lastAutoAttempt<60)return;
-        if(!personal && accountPrefs().getInt("introStep",0)==1)return;
+        if(!catalogAvailable() && accountPrefs().getInt("introStep",0)==1)return;
         if(data.optInt("schema")==2 && MobileApi.fresh(data.optLong("saved"),now()) &&
-                Market.text(data,"warning").isEmpty())return;
+                (!BuildConfig.ITAD_STAGING_PROXY || data.optInt("stagingProxy")==2) && Market.text(data,"warning").isEmpty())return;
         lastAutoAttempt=now();
         refresh();
     }
@@ -240,7 +308,7 @@ public final class MainActivity extends Activity {
             return snapshot;
         },snapshot->{
             loadingFirstFeed=false;data=snapshot;note=Market.text(data,"warning");
-            int retry=data.optInt("retryAfter");if(retry>0)pause(retry);
+            int retry=data.optInt("retryAfter");if(retry>0)pause(retry,data.optBoolean("proxyRetry"));
             if(force)screen.refreshDetails();
             screen.updated();if(force)screen.refreshSelectedPrices();reloadAlerts();
         });
@@ -256,7 +324,7 @@ public final class MainActivity extends Activity {
         },updated->{data=updated;screen.render(false);});
     }
     void detailPrices(JSONObject game){
-        if(!personal || backoff>now())return;
+        if(!catalogAvailable() || catalogRetryAt()>now())return;
         io.execute(()->{
             if(isDestroyed() || !signedIn)return;
             try{JSONObject item=api.detailPrices(game);runOnUiThread(()->{if(!isDestroyed() && signedIn)screen.detailResult(item);});}
@@ -294,7 +362,7 @@ public final class MainActivity extends Activity {
             JSONArray hits=null;String error="";
             if(current.getAsBoolean())try{hits=api.search(term);}
             catch(MobileApi.Failure e){error=e.getMessage();
-                if(e.status==429){long until=now()+e.retry;runOnUiThread(()->{backoff=Math.max(backoff,until);accountPrefs().edit().putLong("backoff",backoff).apply();});}
+                if(e.status==429)runOnUiThread(()->pause(e.retry,e.proxy));
             }catch(Exception e){error="Catalog offline · showing saved matches";}
             final JSONArray result=hits;final String message=error;
             runOnUiThread(()->{if(!isDestroyed())done.accept(result,message);});
@@ -349,7 +417,7 @@ public final class MainActivity extends Activity {
                 JSONObject universal=alerts.document.optJSONObject("universal");
                 if(universal!=null && universal.optBoolean("enabled"))
                     alerts.reconcileUniversal(updated.optJSONArray("wishlist"));
-                if(!add && vault.read("personalKey").isEmpty() && alerts.rules.has(game.getString("id")))alerts.disable(game.getString("id"));
+                if(!add && !api.hasCatalogAccess() && alerts.rules.has(game.getString("id")))alerts.disable(game.getString("id"));
                 AlertJob.schedule(this,alerts.monitoring());
             }
             return updated;
@@ -380,7 +448,7 @@ public final class MainActivity extends Activity {
         JSONObject rule = rule(id);
         return PriceAlerts.gameSpecific(rule) ? rule : null;
     }
-    boolean needsWaitlist(JSONObject game){return !personal && !Market.contains(data.optJSONArray("wishlist"),Market.text(game,"id"));}
+    boolean needsWaitlist(JSONObject game){return !catalogAvailable() && !Market.contains(data.optJSONArray("wishlist"),Market.text(game,"id"));}
     void saveAlert(JSONObject game,String mode,JSONArray shops,long target){
         final JSONObject current=data;final boolean add=needsWaitlist(game);
         run(()->{
@@ -441,6 +509,7 @@ public final class MainActivity extends Activity {
         else if(request==82 && signedIn)reloadAlerts();
     }
     private boolean handle(Intent intent){
+        if(intent!=null && UpdateJob.OPEN.equals(intent.getAction())){setIntent(new Intent());checkForUpdates();return true;}
         if(intent!=null && "in.rupeeraid.mobile.PRICE_ALERT".equals(intent.getAction()) && signedIn){
             String id=intent.getStringExtra("alertId"),batch=intent.getStringExtra("alertBatch");setIntent(new Intent());
             if(id!=null && !busy)openEvent(id);else {screen.openAlertBatch(batch);reloadAlerts();}return true;
@@ -513,6 +582,7 @@ public final class MainActivity extends Activity {
             boolean reconnect=signedIn;
             run(()->{api.login(code,pending.getString("verifier"),pending.optString("scope",MobileApi.OLD_SCOPE));return new JSONObject();},result->{
                 signedIn=true;
+                if(BuildConfig.ITAD_STAGING_PROXY)accountPrefs().edit().putInt("introStep",2).apply();
                 if(reconnect){notice("IsThereAnyDeal reconnected. You can edit your lists.");screen.render(false);}
                 else if(accountPrefs().getInt("introStep",0)==1)screen.render(true);
                 else screen.go("home");

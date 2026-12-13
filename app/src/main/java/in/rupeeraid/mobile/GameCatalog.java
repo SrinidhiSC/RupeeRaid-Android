@@ -43,9 +43,8 @@ final class GameCatalog {
             case "editorial":return PublicGameDetails.editorial(id,Market.text(game,"slug"));
             case "relations":{
                 JSONArray items=PublicGameDetails.relations(id,Market.text(game,"slug"));
-                String key=storage.read("personalKey");
-                if(items.length()>0 && !key.isEmpty()){
-                    try{return api.priceCatalog(items,key);}
+                if(items.length()>0 && api.hasCatalogAccess()){
+                    try{return api.priceCatalog(items);}
                     catch(java.io.IOException unavailable){/* The catalog rows also work without prices. */}
                 }
                 return items;
@@ -80,7 +79,7 @@ final class GameCatalog {
                     if(packs?(type.equals("dlc") || type.equals("package")):type.equals("game"))filtered.put(item);
                 }
                 if(packs && filtered.length()>0){
-                    try{return api.priceCatalog(filtered,storage.read("personalKey"));}
+                    try{return api.priceCatalog(filtered);}
                     catch(java.io.IOException unavailable){/* Keep matching titles if their quotes are temporarily unavailable. */}
                 }
                 return filtered;
@@ -101,7 +100,7 @@ final class GameCatalog {
             }
             if(mapped.length()>0){
                 java.util.Map<String,JSONObject> quoted=new java.util.HashMap<>();
-                for(JSONObject row:Market.objects(api.priceCatalog(mapped,storage.read("personalKey"))))
+                for(JSONObject row:Market.objects(api.priceCatalog(mapped)))
                     quoted.put(row.getString("id"),row);
                 for(JSONObject row:Market.objects(mapped)){
                     JSONObject quote=quoted.get(row.getString("id"));

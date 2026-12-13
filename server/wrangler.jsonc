@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rupeeraid-api-staging",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-12-13",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "ITAD_PILOT_USERNAMES": "",
+    "REQUESTS_PER_USER_PER_MINUTE": 100,
+    "UPSTREAM_REQUESTS_PER_FIVE_MINUTES": 100,
+    "SEARCH_CACHE_SECONDS": 0,
+    "PRICE_CACHE_SECONDS": 0
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "LIMITS", "class_name": "RequestLimits" }]
+  },
+  "ratelimits": [
+    { "name": "AUTH_ATTEMPTS", "namespace_id": "222034", "simple": { "limit": 30, "period": 60 } }
+  ],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RequestLimits"] }]
+}

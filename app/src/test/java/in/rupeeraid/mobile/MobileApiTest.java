@@ -21,6 +21,82 @@ public class MobileApiTest {
             .put("url","https://itad.link/example/?affiliate=test").put("cut",100)
             .put("timestamp","2026-01-01T12:00:00+05:30").put("voucher","INDIA");
     }
+    @Test public void stagingSearchAndPricesUseItadSessionWithoutSendingKeyOrRefreshToken() throws Exception {
+        Memory disk=new Memory();
+        disk.write("oauth",new JSONObject().put("access_token","old").put("refresh_token","renew")
+            .put("expires",Long.MAX_VALUE).toString());
+        disk.write("personalKey","saved-personal-key");
+        String proxy="https://rupeeraid-api-staging.rupeeraid-api.workers.dev";
+        List<String> calls=new ArrayList<>();
+        MobileApi api=new MobileApi(disk,"client",(url,method,header,credential,format,body)->{
+            calls.add(url);
+            if(url.equals("https://isthereanydeal.com/oauth/token/")){
+                assertEquals("",header);
+                assertTrue(body.contains("refresh_token=renew"));
+                return new JSONObject().put("access_token","new").put("token_type","Bearer");
+            }
+            assertTrue(url.startsWith(proxy+"/v1/games/"));
+            assertEquals("Authorization",header);
+            if(credential.equals("Bearer old"))throw new MobileApi.Failure(401,0,"Expired");
+            assertEquals("Bearer new",credential);
+            if(method.equals("GET"))return new JSONArray().put(game());
+            assertEquals(ID,new JSONArray(body).getString(0));
+            return new JSONArray().put(new JSONObject().put("id",ID)
+                .put("deals",new JSONArray().put(offer("Steam","INR"))));
+        },true);
+        assertEquals(1,api.search("contract").length());
+        assertEquals(Arrays.asList(proxy+"/v1/games/search?results=25&title=contract",
+            "https://isthereanydeal.com/oauth/token/",proxy+"/v1/games/search?results=25&title=contract",
+            proxy+"/v1/games/prices?country=IN&vouchers=true"),calls);
+        assertEquals("saved-personal-key",disk.read("personalKey"));
+    }
+    @Test public void stagingCatalogRoutesNeedNoPersonalKeyAndAccountWritesStayDirect() throws Exception {
+        Memory disk=new Memory();
+        disk.write("oauth",new JSONObject().put("access_token","session").put("expires",Long.MAX_VALUE)
+            .put("scope",MobileApi.OLD_SCOPE).toString());
+        List<String> calls=new ArrayList<>();
+        MobileApi api=new MobileApi(disk,"client",(url,method,header,credential,format,body)->{
+            assertEquals("Authorization",header);
+            assertEquals("Bearer session",credential);
+            calls.add(method+" "+url);
+            return new JSONObject();
+        },true);
+        assertTrue(api.hasCatalogAccess());
+        String proxy="https://rupeeraid-api-staging.rupeeraid-api.workers.dev/v1";
+        for(String path:Arrays.asList("/games/info/v2","/stats/waitlist/v1","/games/history/v2",
+                "/games/bundles/v2","/games/giveaways/v1")){
+            api.gameData(path+"?id="+ID,"GET",null);
+            assertEquals("GET "+proxy+path+"?id="+ID,calls.get(calls.size()-1));
+        }
+        for(String path:Arrays.asList("/games/storelow/v2","/games/historylow/v1","/games/subs/v1",
+                "/lookup/id/shop/61/v1","/lookup/shop/61/id/v1","/lookup/shop/35/id/v1","/lookup/shop/16/id/v1")){
+            api.gameData(path,"POST","[]");
+            assertEquals("POST "+proxy+path,calls.get(calls.size()-1));
+        }
+        assertThrows(MobileApi.Failure.class,()->api.gameData("/user/info/v2","GET",null));
+        api.changeWaitlist(ID,true);
+        assertEquals("PUT https://api.isthereanydeal.com/waitlist/games/v1",calls.get(calls.size()-1));
+    }
+    @Test public void stagingCatalogCooldownDoesNotBlockAnAccountWrite() throws Exception {
+        Memory disk=new Memory();
+        disk.write("oauth",new JSONObject().put("access_token","session").put("expires",Long.MAX_VALUE)
+            .put("scope",MobileApi.OLD_SCOPE).toString());
+        List<String> calls=new ArrayList<>();
+        MobileApi api=new MobileApi(disk,"client",(url,method,header,credential,format,body)->{
+            calls.add(url);
+            if(url.contains(".workers.dev/"))throw new MobileApi.Failure(429,30,"Catalog rate limited");
+            return new JSONObject();
+        },true);
+        MobileApi.Failure first=assertThrows(MobileApi.Failure.class,()->api.search("portal"));
+        assertEquals(429,first.status);
+        assertTrue(first.proxy);
+        assertTrue(api.cooldownUntil(true)>0);
+        assertEquals(0,api.cooldownUntil(false));
+        assertTrue(assertThrows(MobileApi.Failure.class,()->api.search("quake")).proxy);
+        api.changeWaitlist(ID,true);
+        assertEquals(2,calls.size());
+        assertEquals("https://api.isthereanydeal.com/waitlist/games/v1",calls.get(1));
+    }
     @Test public void earlyAccessTokenRejectionRenewsOnceAndKeepsPricingKey() throws Exception {
         Memory disk=new Memory();
         disk.write("oauth",new JSONObject().put("access_token","old").put("refresh_token","renew")

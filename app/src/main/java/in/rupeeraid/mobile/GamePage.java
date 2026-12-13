@@ -66,7 +66,7 @@ final class GamePage {
         tabs=new HorizontalScrollView(a);tabs.setHorizontalScrollBarEnabled(false);tabRow=w.row();tabs.addView(tabRow);
         LinearLayout.LayoutParams spacing=new LinearLayout.LayoutParams(-1,-2);spacing.topMargin=w.dp(12);page.addView(tabs,spacing);
         content=w.column();page.addView(content);
-        if(a.personal && !loaded.containsKey("about"))request("about");
+        if(a.catalogAvailable() && !loaded.containsKey("about"))request("about");
         paintTabs(false);paintContent();
         final int oldY=scrollY,oldX=tabX;ScrollView current=scroll;HorizontalScrollView strip=tabs;
         current.post(()->{current.scrollTo(0,oldY);strip.scrollTo(oldX,0);});
@@ -113,7 +113,7 @@ final class GamePage {
             }
         }
         heroInfo.setText(metadata);heroInfo.setVisibility(metadata.isEmpty()?View.GONE:View.VISIBLE);w.ellipsis(heroInfo,2);
-        if(a.personal && !loaded.containsKey("about"))return;
+        if(a.catalogAvailable() && !loaded.containsKey("about"))return;
         String portrait=info==null?"":Market.art(info,"boxart");
         if(portrait.isEmpty())portrait=Market.art(game,"boxart");
         String url=portrait.isEmpty()?Market.art(game,"banner600","banner400","banner300","banner145"):portrait;
@@ -133,7 +133,7 @@ final class GamePage {
         if(!add && list.equals("library")){
             new AlertDialog.Builder(a).setTitle("Remove from Collection?").setMessage("This removes the game and its copies from your IsThereAnyDeal Collection.")
                 .setNegativeButton("Cancel",null).setPositiveButton("Remove",(d,i)->a.changeList(game,list,false)).show();
-        }else if(!add && list.equals("wishlist") && a.rule(id)!=null && !a.personal){
+        }else if(!add && list.equals("wishlist") && a.rule(id)!=null && !a.catalogAvailable()){
             new AlertDialog.Builder(a).setTitle("Remove from Wishlist?").setMessage("Your alert needs Wishlist access to check prices. Removing this game also turns off its alert on this phone.")
                 .setNegativeButton("Cancel",null).setPositiveButton("Remove",(d,i)->a.changeList(game,list,false)).show();
         }else a.changeList(game,list,add);
@@ -166,7 +166,7 @@ final class GamePage {
     private void paintContent(){
         loaded.entrySet().removeIf(entry-> !entry.getValue().has("message") &&
                 !MobileApi.fresh(entry.getValue().optLong("saved"),MainActivity.now()));
-        if(a.personal && !loaded.containsKey("about"))request("about");
+        if(a.catalogAvailable() && !loaded.containsKey("about"))request("about");
         content.removeAllViews();
         if(tab.equals("offers")){offerOverview();return;}
         String active=tab;
@@ -425,7 +425,7 @@ final class GamePage {
                 lowColor(new Market.LowPeriod[]{Market.LowPeriod.ALL_TIME,Market.LowPeriod.YEAR,Market.LowPeriod.QUARTER}[i]));
         }
         offers();
-        if(best==null && a.personal)button(content,"Search other editions",()->screen.relatedSearch(GameCatalog.seriesQuery(Market.text(game,"title"))));
+        if(best==null && a.catalogAvailable())button(content,"Search other editions",()->screen.relatedSearch(GameCatalog.seriesQuery(Market.text(game,"title"))));
         List<JSONObject> catalog=Market.objects(relations==null?rowsFor("packs"):relations);
         List<JSONObject> packages=new ArrayList<>();
         if(relations==null)packages.addAll(Market.objects(rowsFor("memberships")));
@@ -472,7 +472,7 @@ final class GamePage {
         line(tile,detail,11,MUTED,false,4);
     }
     private boolean loadingPriceHistory(){
-        return a.personal && (waiting.contains("record") || waiting.contains("lows") || waiting.contains("historyAll"));
+        return a.catalogAvailable() && (waiting.contains("record") || waiting.contains("lows") || waiting.contains("historyAll"));
     }
     private void history(JSONArray rows){
         line(content,"Store history · "+(historyKey.equals("history")?"past three months":historyKey.equals("historyYear")?"past year":"all available dates"),19,WHITE,true,14);
