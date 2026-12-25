@@ -33,32 +33,72 @@ final class DealFeed extends BaseAdapter {
     }
     private final java.util.Set<Integer> wishlistRows=new java.util.HashSet<>();
     private final java.util.function.Predicate<JSONObject> alertEnabled;
+    private final java.util.function.Predicate<JSONObject> priceLoading;
     private final Consumer<JSONObject> editAlert;
 
     DealFeed(MarketWidgets widgets,String platform,Consumer<JSONObject> open) {
-        this(widgets,platform,DrmFilter.saved(widgets.context),open,g->false,g->{});
+        this(widgets,platform,DrmFilter.saved(widgets.context),open,g->false,g->{},g->false);
     }
     DealFeed(MarketWidgets widgets,String platform,java.util.Set<String> drm,Consumer<JSONObject> open,
              java.util.function.Predicate<JSONObject> alertEnabled, Consumer<JSONObject> editAlert) {
-        this.drm=drm;this.w=widgets;this.platform=platform;this.open=open;this.alertEnabled=alertEnabled;this.editAlert=editAlert;
+        this(widgets,platform,drm,open,alertEnabled,editAlert,g->false);
+    }
+    DealFeed(MarketWidgets widgets,String platform,java.util.Set<String> drm,Consumer<JSONObject> open,
+             java.util.function.Predicate<JSONObject> alertEnabled, Consumer<JSONObject> editAlert,
+             java.util.function.Predicate<JSONObject> priceLoading) {
+        this.drm=drm;this.w=widgets;this.platform=platform;this.open=open;this.alertEnabled=alertEnabled;this.editAlert=editAlert;this.priceLoading=priceLoading;
     }
     void add(View header) { items.add(header); }
+    private static final int TYPE_DEAL_ROW=0,TYPE_LIBRARY_PAIR=1;
     void addLibrary(List<JSONObject> games){
         for(int i=0;i<games.size();i+=2)items.add(games.subList(i,Math.min(i+2,games.size())));
     }
-    private View libraryPair(List<?> pair){
-        LinearLayout row=w.row();w.pad(row,12,4,12,5);
-        for(int i=0;i<2;i++){
-            LinearLayout tile=w.column();LinearLayout.LayoutParams lp=w.flex();lp.setMargins(w.dp(4),0,w.dp(4),0);row.addView(tile,lp);
-            if(i>=pair.size())continue;
-            JSONObject game=(JSONObject)pair.get(i);tile.setClipToOutline(true);w.action(tile,w.shape(PANEL,16),()->open.accept(game));
-            FrameLayout banner=new FrameLayout(w.context);tile.addView(banner,new LinearLayout.LayoutParams(-1,w.dp(88)));
-            ImageView art=w.artView();banner.addView(art);w.art(art,game,"banner400","banner300","boxart");
-            TextView owned=w.badge("OWNED",true);FrameLayout.LayoutParams mark=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.END);
-            mark.setMargins(0,w.dp(6),w.dp(6),0);banner.addView(owned,mark);
-            TextView title=w.text(Market.text(game,"title"),14,WHITE,true);w.ellipsis(title,1);w.pad(title,10,9,10,10);tile.addView(title);
+    private final class LibraryPairRow extends LinearLayout {
+        final LinearLayout[] tiles=new LinearLayout[2];
+        final ImageView[] arts=new ImageView[2];
+        final TextView[] titles=new TextView[2];
+        final JSONObject[] games=new JSONObject[2];
+        LibraryPairRow(){
+            super(w.context);
+            setGravity(Gravity.CENTER_VERTICAL);
+            w.pad(this,12,4,12,5);
+            for(int i=0;i<2;i++){
+                final int slot=i;
+                LinearLayout tile=w.column();
+                LinearLayout.LayoutParams lp=w.flex();lp.setMargins(w.dp(4),0,w.dp(4),0);
+                addView(tile,lp);
+                tile.setClipToOutline(true);
+                w.action(tile,w.shape(PANEL,16),()->{if(games[slot]!=null)open.accept(games[slot]);});
+                FrameLayout banner=new FrameLayout(w.context);
+                tile.addView(banner,new LinearLayout.LayoutParams(-1,w.dp(88)));
+                ImageView art=w.artView();
+                banner.addView(art);
+                TextView owned=w.badge("OWNED",true);
+                FrameLayout.LayoutParams mark=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.END);
+                mark.setMargins(0,w.dp(6),w.dp(6),0);
+                banner.addView(owned,mark);
+                TextView title=w.text("",14,WHITE,true);
+                w.ellipsis(title,1);w.pad(title,10,9,10,10);
+                tile.addView(title);
+                tiles[i]=tile;arts[i]=art;titles[i]=title;
+            }
         }
-        return row;
+        void bind(List<?> pair){
+            for(int i=0;i<2;i++){
+                if(i>=pair.size()){
+                    games[i]=null;
+                    tiles[i].setVisibility(INVISIBLE);
+                    tiles[i].setClickable(false);
+                    continue;
+                }
+                JSONObject game=(JSONObject)pair.get(i);
+                games[i]=game;
+                tiles[i].setVisibility(VISIBLE);
+                tiles[i].setClickable(true);
+                w.art(arts[i],game,"banner400","banner300","boxart");
+                titles[i].setText(Market.text(game,"title"));
+            }
+        }
     }
     void addGames(List<JSONObject> games,int limit) { addGames(games,limit,false); }
     void addGames(List<JSONObject> games,int limit,boolean wishlist) {
@@ -72,11 +112,20 @@ final class DealFeed extends BaseAdapter {
     @Override public long getItemId(int position) { return position; }
     @Override public boolean areAllItemsEnabled() { return false; }
     @Override public boolean isEnabled(int position) { return items.get(position) instanceof JSONObject; }
-    @Override public int getItemViewType(int position) { return isEnabled(position)?0:IGNORE_ITEM_VIEW_TYPE; }
+    @Override public int getViewTypeCount() { return 2; }
+    @Override public int getItemViewType(int position) {
+        Object item=items.get(position);
+        if(item instanceof JSONObject)return TYPE_DEAL_ROW;
+        if(item instanceof List)return TYPE_LIBRARY_PAIR;
+        return IGNORE_ITEM_VIEW_TYPE;
+    }
     @Override public View getView(int position,View recycled,ViewGroup parent) {
         Object item=items.get(position);
         if(item instanceof View)return (View)item;
-        if(item instanceof List)return libraryPair((List<?>)item);
+        if(item instanceof List){
+            LibraryPairRow pair=recycled instanceof LibraryPairRow?(LibraryPairRow)recycled:new LibraryPairRow();
+            pair.bind((List<?>)item);return pair;
+        }
         DealRow row=recycled instanceof DealRow?(DealRow)recycled:new DealRow();
         row.bind((JSONObject)item,wishlistRows.contains(position));return row;
     }
@@ -86,6 +135,8 @@ final class DealFeed extends BaseAdapter {
         final LinearLayout marks;
         final FrameLayout alert;
         final Icon bellOff,bellOn;
+        final android.graphics.drawable.Drawable alertBgOff,alertBgOn;
+        boolean alertActive;
         JSONObject game;
         DealRow() {
             super(w.context);
@@ -116,13 +167,18 @@ final class DealFeed extends BaseAdapter {
             alert=new FrameLayout(w.context);
             bellOff=new Icon(w.context,"bell",MUTED);bellOn=new Icon(w.context,"bell-on",ACCENT);
             for(Icon icon:new Icon[]{bellOff,bellOn})alert.addView(icon,new FrameLayout.LayoutParams(w.dp(19),w.dp(19),Gravity.CENTER));
-            w.action(alert,w.shape(PANEL,12),()->editAlert.accept(game));
+            android.content.res.ColorStateList ripple=android.content.res.ColorStateList.valueOf((ACCENT&0x00ffffff)|0x33000000);
+            alertBgOff=new android.graphics.drawable.RippleDrawable(ripple,w.shape(PANEL,12),new ColorDrawable(0xffffffff));
+            alertBgOn=new android.graphics.drawable.RippleDrawable(ripple,w.shape(ACCENT_SURFACE,12),new ColorDrawable(0xffffffff));
+            w.action(alert,w.shape(PANEL,12),()->{if(game!=null)editAlert.accept(game);});
+            alert.setBackground(alertBgOff);
             bar.addView(alert,new LayoutParams(w.dp(48),w.dp(48)));
             
         }
         void bind(JSONObject value,boolean wishlist) {
             game=value;title.setText(Market.text(game,"title"));
             RowData display=rendered.get(game);
+            boolean loading=priceLoading.test(game);
             if(display==null || display.offer!=null && !Market.active(display.offer,System.currentTimeMillis()/1000)){
                 display=new RowData(game,platform,drm);rendered.put(game,display);
             }
@@ -131,15 +187,18 @@ final class DealFeed extends BaseAdapter {
             alert.setVisibility(wishlist?VISIBLE:GONE);
             if(wishlist){
                 boolean on=alertEnabled.test(game);
+                if(alertActive!=on){
+                    alertActive=on;
+                    alert.setBackground(on?alertBgOn:alertBgOff);
+                    alert.setElevation(on?w.dp(5):0);
+                }
                 bellOff.setVisibility(on?GONE:VISIBLE);bellOn.setVisibility(on?VISIBLE:GONE);
                 alert.setSelected(on);alert.setContentDescription((on?"Alert on for ":"Alert off for ")+Market.text(game,"title"));
                 alert.setTooltipText(on?"Edit price alert":"Set price alert");
-                w.action(alert,w.shape(on?ACCENT_SURFACE:PANEL,12),()->editAlert.accept(game));
-                alert.setElevation(on?w.dp(5):0);
             }
             metadata.setPaintFlags(metadata.getPaintFlags() & ~android.graphics.Paint.STRIKE_THRU_TEXT_FLAG);
             if(offer==null){
-                metadata.setText(Market.NO_PRICE);price.setText("—");w.priceStyle(price,Market.LowPeriod.NONE);price.setTextColor(MUTED);
+                metadata.setText(loading?"Loading prices…":Market.NO_PRICE);price.setText(loading?"…":"—");w.priceStyle(price,Market.LowPeriod.NONE);price.setTextColor(MUTED);
                 marks.setVisibility(GONE);
             }else{
                 String age=age(Market.text(offer,"updated"));

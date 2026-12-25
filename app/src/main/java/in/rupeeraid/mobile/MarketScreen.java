@@ -65,27 +65,28 @@ final class MarketScreen {
     private JSONObject indexedSnapshot;
     private List<JSONObject> localHits=Collections.emptyList();
     private volatile long revision;
-    private boolean active=true,lookupRunning;
+    private boolean active=true;
+    private final Set<Long> runningLookups=new HashSet<>();
     private String searchStatus="",attempted="";
-    private long nextLookup;
     private final Runnable localTask=this::matchSaved,remoteTask=this::lookup;
 
     private boolean scopedList(){return Arrays.asList("wishlist","deals","library").contains(section.equals("search")?returnFromSearch:section);}
     private boolean scopedSearch(){return section.equals("search") && scopedList();}
     private boolean searching(){return active && a.signedIn && selected==null && section.equals("search");}
     void pauseSearch(){
-        active=false;attempted="";revision++;typing.removeCallbacks(localTask);typing.removeCallbacks(remoteTask);
+        active=false;attempted="";revision++;typing.removeCallbacks(localTask);typing.removeCallbacks(remoteTask);status();
     }
     void resumeSearch(){active=true;if(searching())queueSearch();}
     void dispose(){pauseSearch();matcher.shutdownNow();}
     private void queueSearch(){
         revision++;typing.removeCallbacks(localTask);typing.removeCallbacks(remoteTask);
-        if(!searching())return;
-        typing.postDelayed(localTask,35);
+        if(!searching()){status();return;}
+        typing.postDelayed(localTask,30);
         if(!scopedSearch() && a.catalogAvailable() && TitleIndex.words(query).length()>=2 && !query.trim().equalsIgnoreCase(catalogQuery)){
             searchStatus="Searching the PC catalog…";
-            typing.postDelayed(remoteTask,Math.max(700,nextLookup-android.os.SystemClock.uptimeMillis()));
+            typing.postDelayed(remoteTask,250);
         }else searchStatus="";
+        status();
     }
     private void matchSaved(){
         long generation=revision;String term=query;JSONObject snapshot=a.data;
@@ -97,24 +98,35 @@ final class MarketScreen {
         });
     }
     private void lookup(){
-        if(!searching() || scopedSearch() || !a.catalogAvailable() || lookupRunning)return;
+        if(!searching() || scopedSearch() || !a.catalogAvailable())return;
         String term=query.trim();
         if(TitleIndex.words(term).length()<2 || term.equalsIgnoreCase(attempted))return;
         if(a.catalogRetryAt()>MainActivity.now()){
             searchStatus="Catalog cooling down · showing saved matches";updateSearchList();
             typing.postDelayed(remoteTask,1000*(a.catalogRetryAt()-MainActivity.now()+1));return;
         }
-        long generation=revision;lookupRunning=true;attempted=term;status();
-        a.onlineSearch(term,()->generation==revision,(hits,error)->{
-            lookupRunning=false;status();nextLookup=android.os.SystemClock.uptimeMillis()+1800;
-            if(!searching())return;
-            if(generation!=revision){attempted="";queueSearch();return;}
-            catalogQuery=hits==null?"":term;catalogResults=hits==null?new JSONArray():hits;
+        long generation=revision;runningLookups.add(generation);attempted=term;status();
+        a.onlineSearch(term,()->generation==revision,(partial,note)->{
+            if(!searching() || generation!=revision || partial==null)return;
+            catalogResults=partial;
+            searchStatus=note;
+            updateSearchList();
+        },(hits,error)->{
+            if(!searching() || generation!=revision)return;
+            if(hits!=null){
+                catalogQuery=term;
+                catalogResults=hits;
+            }else if(catalogResults.length()==0){
+                catalogQuery="";
+            }
             searchStatus=error;updateSearchList();
             if(hits==null && a.catalogRetryAt()>MainActivity.now()){
                 attempted="";
                 typing.postDelayed(remoteTask,1000*(a.catalogRetryAt()-MainActivity.now()+1));
             }
+        },()->{
+            runningLookups.remove(generation);
+            status();
         });
     }
     MarketScreen(MainActivity activity){
@@ -165,7 +177,9 @@ final class MarketScreen {
         boolean animate=motion(a);
         if(progress.isIndeterminate()!=animate){progress.setIndeterminate(animate);if(!animate)progress.setProgress(100);}
         boolean manual=a.manualSync;
-        progress.setVisibility(!manual && (a.busy || !a.ready || lookupRunning && searching())?View.VISIBLE:View.GONE);
+        boolean searchLoading=searching() && !scopedSearch() && runningLookups.contains(revision)
+                && TitleIndex.words(query).length()>=2 && !query.trim().equalsIgnoreCase(catalogQuery);
+        progress.setVisibility(!manual && (a.busy || !a.ready || searchLoading)?View.VISIBLE:View.GONE);
         syncIndicator.setVisibility(manual?View.VISIBLE:View.GONE);
         if(manual && animate && syncIcon.getAnimation()==null){
             android.view.animation.RotateAnimation spin=new android.view.animation.RotateAnimation(0,360,
@@ -189,9 +203,9 @@ final class MarketScreen {
         ((View)refreshAction.getParent().getParent()).setEnabled(!a.busy && wait==0);
     }
     void reset(){
-        section=startupTab();query="";order=defaultSort();selected=null;positions.clear();
+        section=startupTab();query="";order="search".equals(section)?"Default":defaultSort();selected=null;positions.clear();
         gamePage=null;trail.clear();restoredId="";restoredTab="";
-        revision++;localHits=Collections.emptyList();attempted="";searchStatus="";catalogResults=new JSONArray();catalogQuery="";listKey="";list=null;carouselX=0;
+        revision++;runningLookups.clear();localHits=Collections.emptyList();attempted="";searchStatus="";catalogResults=new JSONArray();catalogQuery="";listKey="";list=null;carouselX=0;
     }
     void restore(Bundle bundle){
         restoredActivity=true;settingsOffset=bundle.getInt("settingsOffset");
@@ -199,7 +213,7 @@ final class MarketScreen {
         section=bundle.getString("route",startupTab());returnFromSearch=bundle.getString("searchOrigin","home");
         wishlistQuery=bundle.getString("wishlistQuery","");alertBatch=bundle.getString("alertBatch");
         if(bundle.containsKey("wishlistDrm"))wishlistDrm=new LinkedHashSet<>(bundle.getStringArrayList("wishlistDrm"));
-        order=bundle.getString("sort",defaultSort());query=bundle.getString("query","");
+        order=bundle.getString("sort","search".equals(section)?"Default":defaultSort());query=bundle.getString("query","");
         listKey=bundle.getString("listKey","");int[] position=bundle.getIntArray("position");
         if(position!=null)positions.put(listKey,position);
         carouselX=bundle.getInt("carousel");
@@ -226,7 +240,7 @@ final class MarketScreen {
             returnFromSearch=section;openKeyboard=true;
         }
         if(!"search".equals(destination)){revision++;attempted="";localHits=Collections.emptyList();hideKeyboard();query="";catalogQuery="";catalogResults=new JSONArray();}
-        selected=null;gamePage=null;trail.clear();section=destination;order=defaultSort();a.note="";render(true);
+        selected=null;gamePage=null;trail.clear();section=destination;order="search".equals(destination)?"Default":defaultSort();a.note="";render(true);
         a.refreshIfExpired();
         if("library".equals(destination))a.libraryPrices();
     }
@@ -255,14 +269,20 @@ final class MarketScreen {
         hideKeyboard();
     }
     void offerError(JSONObject game,String message){
-        if(gamePage!=null && gamePage.id.equals(Market.text(game,"id"))){gamePage.offerMessage=message;render(false);}
+        if(gamePage!=null && gamePage.id.equals(Market.text(game,"id"))){gamePage.offersPending=false;gamePage.offerMessage=message;render(false);}
     }
     void keyChanged(){attempted="";catalogQuery="";catalogResults=new JSONArray();if(searching())queueSearch();if(gamePage!=null)gamePage.credentialsChanged();render(false);if(selected!=null)a.detailPrices(selected);}
     void detailResult(JSONObject game){
-        if(selected!=null && selected.optString("id").equals(game.optString("id"))){selected=game;if(gamePage!=null)gamePage.offerMessage=Market.text(game,"offerWarning");render(false);}
+        if(selected!=null && selected.optString("id").equals(game.optString("id"))){selected=game;if(gamePage!=null){gamePage.offersPending=false;gamePage.offerMessage=Market.text(game,"offerWarning");}render(false);}
     }
     private void hideKeyboard(){
         if(search!=null)((InputMethodManager)a.getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);
+    }
+    void listUpdated(String gameId){
+        if(a.signedIn && selected!=null && gamePage!=null && headerMode.equals("game") && gameId.equals(gamePage.id)){
+            gamePage.refreshActions();status();return;
+        }
+        render(false);
     }
     void render(boolean transition){
         if(a.ready && splashElapsed)finishSplash();
@@ -324,6 +344,8 @@ final class MarketScreen {
                 public void afterTextChanged(Editable e){}
             });
             search.setOnEditorActionListener((v,id,event)->{if(id==EditorInfo.IME_ACTION_SEARCH){
+                typing.removeCallbacks(remoteTask);
+                lookup();
                 hideKeyboard();return true;}return false;});
             queueSearch();
             if(openKeyboard){
@@ -488,10 +510,10 @@ final class MarketScreen {
         a.addContentView(cover,new ViewGroup.LayoutParams(-1,-1));cover.requestApplyInsets();
         boolean animate=motion(a);
         if(animate){
-            fill.setPivotX(0);fill.setScaleX(0);fill.animate().scaleX(1).setDuration(2050).start();
-            rim.setScaleX(.84f);rim.setScaleY(.84f);rim.animate().scaleX(1).scaleY(1).setInterpolator(EASE).setDuration(480).start();
+            fill.setPivotX(0);fill.setScaleX(0);fill.animate().scaleX(1).setDuration(600).start();
+            rim.setScaleX(.84f);rim.setScaleY(.84f);rim.animate().scaleX(1).scaleY(1).setInterpolator(EASE).setDuration(420).start();
         }
-        cover.postDelayed(()->{if(splash==cover){splashElapsed=true;if(a.ready)finishSplash();}},animate?2050:250);
+        cover.postDelayed(()->{if(splash==cover){splashElapsed=true;if(a.ready)finishSplash();}},animate?600:200);
     }
     private void finishSplash(){
         if(splash==null || !splashElapsed)return;
@@ -526,13 +548,20 @@ final class MarketScreen {
     private void updateSearchList(){
         if(list==null || !searching())return;
         listKey="search|PC|"+order+"|"+query;
-        list.setAdapter(buildFeed());
+        int first=list.getFirstVisiblePosition();
+        View topView=list.getChildAt(0);
+        int top=topView==null?0:topView.getTop();
+        DealFeed feed=buildFeed();
+        list.setAdapter(feed);
+        if(first>0 || top!=0)list.setSelectionFromTop(Math.min(first,Math.max(0,feed.getCount()-1)),top);
     }
     private DealFeed buildFeed(){
         String listSection=scopedSearch()?returnFromSearch:section;
         boolean wishlist="wishlist".equals(listSection);
         Set<String> priceDrm=scopedList() && wishlistDrm!=null?wishlistDrm:drm;
-        DealFeed feed=new DealFeed(w,Market.ALL,priceDrm,this::detail,g->a.gameRule(Market.text(g,"id"))!=null,g->AlertEditor.open(a,g));
+        boolean searchPricesLoading=section.equals("search") && !scopedSearch() && runningLookups.contains(revision) && !query.trim().equalsIgnoreCase(catalogQuery);
+        DealFeed feed=new DealFeed(w,Market.ALL,priceDrm,this::detail,g->a.gameRule(Market.text(g,"id"))!=null,g->AlertEditor.open(a,g),
+                g->searchPricesLoading && !g.has("offers"));
         if(section.equals("home")){
             feed.add(quickFilters());
             if(a.data.optLong("saved")==0){
@@ -598,8 +627,17 @@ final class MarketScreen {
         return Market.rows(a.data,key,Market.ALL,"",sort,hideOwned,drm);
     }
     private List<JSONObject> searchRows(){
+        Map<String,JSONObject> localById=new HashMap<>();
+        for(JSONObject game:localHits)localById.put(Market.text(game,"id"),game);
         LinkedHashMap<String,JSONObject> matches=new LinkedHashMap<>();
-        for(JSONObject game:Market.objects(catalogResults))matches.put(Market.text(game,"id"),game);
+        for(JSONObject game:Market.objects(catalogResults)){
+            String id=Market.text(game,"id");
+            JSONObject local=localById.get(id);
+            boolean hasOffers=game.optJSONArray("offers")!=null && game.optJSONArray("offers").length()>0;
+            if(!hasOffers && local!=null && local.optJSONArray("offers")!=null && local.optJSONArray("offers").length()>0)
+                matches.put(id,local);
+            else matches.put(id,game);
+        }
         for(JSONObject game:localHits)matches.putIfAbsent(Market.text(game,"id"),game);
         List<JSONObject> rows=new ArrayList<>(matches.values());
         if("Default".equals(order))return rows;
@@ -910,6 +948,7 @@ final class MarketScreen {
     private void details(){
         if(gamePage==null){
             gamePage=new GamePage(this,a,w,Market.text(selected,"id"));
+            gamePage.offersPending=a.catalogAvailable() && a.catalogRetryAt()<=MainActivity.now() && !selected.has("offers");
             if(!restoredTab.isEmpty()){gamePage.tab=Arrays.asList("lows","packs","bundles").contains(restoredTab)?"offers":restoredTab;restoredTab="";}
         }
         gamePage.mount(page(),selected,Market.ALL,title(section));

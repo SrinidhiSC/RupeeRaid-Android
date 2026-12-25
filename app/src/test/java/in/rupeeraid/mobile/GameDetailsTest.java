@@ -18,6 +18,14 @@ public class GameDetailsTest {
         assertEquals(assets,row.getJSONObject("assets"));
         games.put("packages",new JSONArray());
         assertEquals(0,PublicGameDetails.relatedGames(games).length());
+        JSONObject contained=new JSONObject().put("id","018d937f-4292-724a-a13a-1f1da1e0ad6c")
+                .put("title","Mafia II: Definitive Edition").put("slug","mafia-ii-definitive-edition").put("assets",assets);
+        games.put("packageContents",new JSONArray().put(contained));
+        JSONObject included=PublicGameDetails.relatedGames(games).getJSONObject(0);
+        assertEquals("included",included.getString("type"));
+        assertEquals("Mafia II: Definitive Edition",included.getString("title"));
+        assertEquals("mafia-ii-definitive-edition",included.getString("slug"));
+        assertEquals(assets,included.getJSONObject("assets"));
         games.remove("packages");
         assertThrows(IOException.class,()->PublicGameDetails.relatedGames(games));
     }

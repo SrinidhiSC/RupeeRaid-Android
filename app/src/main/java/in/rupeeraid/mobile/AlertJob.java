@@ -11,8 +11,12 @@ import java.util.concurrent.Executors;
 import org.json.JSONObject;
 
 public final class AlertJob extends JobService {
-    // Foreground writes, token rotation and background checks share a single ordered queue.
+    // Account writes, token rotation and background checks share a single ordered queue.
     static final ExecutorService IO=Executors.newSingleThreadExecutor();
+    // Read-only catalog, detail and search calls run in parallel so they never block list toggles.
+    static final ExecutorService READ_IO=Executors.newFixedThreadPool(4);
+    // Dedicated pool for parallel shop-ID lookups so READ_IO never blocks on its own subtasks.
+    static final ExecutorService LOOKUP_IO=Executors.newFixedThreadPool(3);
     private static final int JOB=8141;
     private static final String CHANNEL="store-price-alerts";
     private volatile int generation;

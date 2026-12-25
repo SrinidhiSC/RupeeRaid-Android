@@ -44,15 +44,20 @@ final class PublicGameDetails {
         for(String field:new String[]{"packages","dlcs"}){
             if(!games.has(field))throw new IOException("Missing game relationships");
             if(games.isNull(field))continue;
-            JSONArray items=games.getJSONArray(field);
-            for(int i=0;i<items.length();i++){
-                JSONObject item=items.getJSONObject(i);
-                rows.put(new JSONObject().put("id",UUID.fromString(item.getString("id")).toString())
-                        .put("title",item.getString("title")).put("slug",item.opt("slug")).put("assets",item.optJSONObject("assets"))
-                        .put("type",field.equals("packages")?"package":"dlc"));
-            }
+            appendRelated(rows,games.getJSONArray(field),field.equals("packages")?"package":"dlc");
         }
+        if(games.has("packageContents") && !games.isNull("packageContents"))
+            appendRelated(rows,games.getJSONArray("packageContents"),"included");
         return rows;
+    }
+
+    private static void appendRelated(JSONArray target,JSONArray items,String type) throws Exception {
+        for(int i=0;i<items.length();i++){
+            JSONObject item=items.getJSONObject(i);
+            target.put(new JSONObject().put("id",UUID.fromString(item.getString("id")).toString())
+                    .put("title",item.getString("title")).put("slug",item.opt("slug")).put("assets",item.optJSONObject("assets"))
+                    .put("type",type));
+        }
     }
 
     static JSONArray packages(int appid,String country) throws Exception {

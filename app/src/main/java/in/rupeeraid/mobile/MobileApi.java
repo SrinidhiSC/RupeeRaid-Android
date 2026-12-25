@@ -117,6 +117,9 @@ final class MobileApi {
         } finally {c.disconnect();}
     }
     private static final Object QUOTA_LOCK = new Object();
+    private static final Object OAUTH_LOCK = new Object();
+    private static final Object QUOTES_LOCK = new Object();
+    private static final Object SEARCH_LOCK = new Object();
     private Object request(String url,String method,String header,String credential,String format,String body) throws Exception {
         boolean proxy=url.startsWith(STAGING_API+"/");
         String cooldown=proxy?"proxyAfter":"after";
@@ -195,14 +198,20 @@ final class MobileApi {
         return String.join(" ",scopes);
     }
     private String bearer(String rejected) throws Exception {
-        JSONObject token=saved("oauth");
-        if(token.optLong("expires")<=now()+10 || ("Bearer "+token.optString("access_token")).equals(rejected)) {
-            String refresh=token.optString("refresh_token");
-            if(refresh.isEmpty())throw new Failure(401,0,"Sign in again to renew your session.");
-            token=token("grant_type=refresh_token&refresh_token="+encode(refresh),refresh,token.optString("scope",OLD_SCOPE));
-            store.write("oauth",token.toString());
+        synchronized (OAUTH_LOCK) {
+            JSONObject token=saved("oauth");
+            String current="Bearer "+token.optString("access_token");
+            if(!rejected.isEmpty() && !current.equals(rejected) && token.optLong("expires")>now()+10) {
+                return current;
+            }
+            if(token.optLong("expires")<=now()+10 || current.equals(rejected)) {
+                String refresh=token.optString("refresh_token");
+                if(refresh.isEmpty())throw new Failure(401,0,"Sign in again to renew your session.");
+                token=token("grant_type=refresh_token&refresh_token="+encode(refresh),refresh,token.optString("scope",OLD_SCOPE));
+                store.write("oauth",token.toString());
+            }
+            return "Bearer "+token.getString("access_token");
         }
-        return "Bearer "+token.getString("access_token");
     }
     private Object account(String path,String method,String body) throws Exception {
         return oauthRequest(API+path,method,body);
@@ -344,7 +353,14 @@ final class MobileApi {
     private void quotes(Collection<String> ids,String key,JSONObject book,long ttl) throws Exception {
         String generation=generation();
         ArrayList<String> missing=new ArrayList<>();
-        for(String id:ids){JSONObject row=book.optJSONObject(id);if(row==null || !generation.equals(row.optString("generation")) || row.optLong("saved")+ttl<=now())missing.add(id);}
+        synchronized(QUOTES_LOCK) {
+            JSONObject latest=saved("quotes");
+            for(Iterator<String> it=latest.keys();it.hasNext();){
+                String k=it.next();
+                if(!book.has(k))book.put(k,latest.get(k));
+            }
+            for(String id:ids){JSONObject row=book.optJSONObject(id);if(row==null || !generation.equals(row.optString("generation")) || row.optLong("saved")+ttl<=now())missing.add(id);}
+        }
         for(int offset=0;offset<missing.size();offset+=BATCH) {
             List<String> batch=missing.subList(offset,Math.min(offset+BATCH,missing.size()));
             JSONArray prices=(JSONArray)pricing("/games/prices/v3?country="+PricingRegion.current.country+"&vouchers=true","POST",key,new JSONArray(batch).toString());
@@ -356,13 +372,19 @@ final class MobileApi {
                 parsed.sort(Comparator.comparingLong(item->item.optLong("paise",Long.MAX_VALUE)));
                 byGame.put(rec.getString("id"),new JSONObject().put("items",consistentLows(new JSONArray(parsed))).put("periods",lows));
             }
-            for(String id:batch){
-                JSONObject result=byGame.get(id);
-                // ITAD omits editions without current offers from successful batches.
-                if(result==null)result=new JSONObject().put("items",new JSONArray());
-                book.put(id,result.put("saved",now()).put("generation",generation));
+            synchronized(QUOTES_LOCK) {
+                JSONObject latest=saved("quotes");
+                long ts=now();
+                for(String id:batch){
+                    JSONObject result=byGame.get(id);
+                    // ITAD omits editions without current offers from successful batches.
+                    if(result==null)result=new JSONObject().put("items",new JSONArray());
+                    result.put("saved",ts).put("generation",generation);
+                    book.put(id,result);
+                    latest.put(id,result);
+                }
+                store.write("quotes",latest.toString());
             }
-            store.write("quotes",book.toString());
         }
     }
     private JSONObject dealPage(JSONObject filters) throws Exception {
@@ -420,29 +442,40 @@ final class MobileApi {
         if (cache.has("completed")) return offers;
         // For the library, a single multi-store query supplies the best verified price.
         // Many collections contain thousands of games, so request these pages only on entry.
-        for (int shop : wishlist ? Market.INR_SHOPS : new int[]{0}) {
-            String shopKey = String.valueOf(shop);
-            JSONArray shops = new JSONArray();
-            if (wishlist) shops.put(shop);
-            else for(int known : Market.INR_SHOPS) shops.put(known);
-            int offset = pages.optInt(shopKey,0);
-            while (offset >= 0) {
-                JSONObject filters = new JSONObject().put(wishlist ? "inWaitlist" : "inCollection",true);
-                JSONObject response = dealPage(new JSONObject().put("shops",shops)
-                        .put("filter",filters).put("nondeals",true).put("mature",true).put("limit",BATCH).put("offset",offset));
-                for (JSONObject game : Market.objects(response.getJSONArray("list"))) {
-                    if (wanted.contains(game.optString("id"))) addOffer(offers,game);
+        int pagesSinceWrite=0;
+        try {
+            for (int shop : wishlist ? Market.INR_SHOPS : new int[]{0}) {
+                String shopKey = String.valueOf(shop);
+                JSONArray shops = new JSONArray();
+                if (wishlist) shops.put(shop);
+                else for(int known : Market.INR_SHOPS) shops.put(known);
+                int offset = pages.optInt(shopKey,0);
+                while (offset >= 0) {
+                    JSONObject filters = new JSONObject().put(wishlist ? "inWaitlist" : "inCollection",true);
+                    JSONObject response = dealPage(new JSONObject().put("shops",shops)
+                            .put("filter",filters).put("nondeals",true).put("mature",true).put("limit",BATCH).put("offset",offset));
+                    for (JSONObject game : Market.objects(response.getJSONArray("list"))) {
+                        if (wanted.contains(game.optString("id"))) addOffer(offers,game);
+                    }
+                    int next = response.optInt("nextOffset",-1);
+                    if (response.optBoolean("hasMore") && next <= offset) throw new IOException("ITAD returned an invalid price page.");
+                    offset = response.optBoolean("hasMore") ? next : -1;
+                    pages.put(shopKey,offset);
+                    if (++pagesSinceWrite >= 5) {
+                        store.write(cacheName,cache.toString());
+                        pagesSinceWrite = 0;
+                    }
                 }
-                int next = response.optInt("nextOffset",-1);
-                if (response.optBoolean("hasMore") && next <= offset) throw new IOException("ITAD returned an invalid price page.");
-                offset = response.optBoolean("hasMore") ? next : -1;
-                pages.put(shopKey,offset);
-                store.write(cacheName,cache.toString());
+            }
+            cache.put("completed",now());
+            store.write(cacheName,cache.toString());
+            pagesSinceWrite = 0;
+            return offers;
+        } finally {
+            if (pagesSinceWrite > 0) {
+                try { store.write(cacheName,cache.toString()); } catch (Exception ignored) {}
             }
         }
-        cache.put("completed",now());
-        store.write(cacheName,cache.toString());
-        return offers;
     }
 
     JSONArray library(JSONArray collection) throws Exception {
@@ -538,24 +571,96 @@ final class MobileApi {
         return result;
     }
 
-    JSONArray search(String query) throws Exception {
-        String key = pricingKey();
-        if (key.isEmpty() && !stagingProxy) throw new Failure(403,0,"Add a personal key in Account to search the full catalog.");
-        JSONObject cached = saved("searchCache");
+    JSONArray cachedSearch(String query) throws Exception {
         String term=TitleIndex.words(query);
         if(term.length()<2)return new JSONArray();
         String generation=generation();
-        JSONArray history=cached.optJSONArray("entries"),recent=new JSONArray();
-        for(JSONObject entry:Market.objects(history)){
-            if(!fresh(entry.optLong("saved"),now()) || !cached.optString("generation").equals(generation))continue;
-            if(term.equals(entry.optString("query")))return entry.getJSONArray("results");
-            recent.put(entry);
+        synchronized(SEARCH_LOCK) {
+            JSONObject cached = saved("searchCache");
+            JSONArray history=cached.optJSONArray("entries");
+            for(JSONObject entry:Market.objects(history)){
+                if(!fresh(entry.optLong("saved"),now()) || !cached.optString("generation").equals(generation))continue;
+                if(term.equals(entry.optString("query")))return entry.getJSONArray("results");
+            }
         }
+        return null;
+    }
+
+    private void cacheSearch(String term,JSONArray result) throws Exception {
+        String generation=generation();
+        synchronized(SEARCH_LOCK) {
+            JSONObject cached = saved("searchCache");
+            JSONArray history=cached.optJSONArray("entries"),recent=new JSONArray();
+            for(JSONObject entry:Market.objects(history)){
+                if(!fresh(entry.optLong("saved"),now()) || !cached.optString("generation").equals(generation))continue;
+                if(term.equals(entry.optString("query")))continue;
+                recent.put(entry);
+            }
+            while(recent.length()>=16)recent.remove(0);
+            recent.put(new JSONObject().put("query",term).put("saved",now()).put("results",result));
+            store.write("searchCache",new JSONObject().put("generation",generation).put("entries",recent).toString());
+        }
+    }
+
+    JSONArray searchTitles(String query) throws Exception {
+        String key = pricingKey();
+        if (key.isEmpty() && !stagingProxy) throw new Failure(403,0,"Add a personal key in Account to search the full catalog.");
+        return (JSONArray)pricing("/games/search/v1?results=25&title="+encode(query.trim()),"GET",key,null);
+    }
+
+    JSONArray filterPcSearchParallel(String query,JSONArray games,java.util.concurrent.ExecutorService pool) throws Exception {
+        String key = pricingKey();
+        Set<String> pending=new LinkedHashSet<>(),confirmed=new HashSet<>();
+        for(JSONObject game:Market.objects(games)){
+            if(!Market.pcEdition(game))continue;
+            String id=game.getString("id");
+            boolean desktop=false;
+            for(JSONObject offer:Market.objects(game.optJSONArray("offers"))){
+                if(Market.supports(offer,"PC") || Market.pcOffer(offer) && offer.optInt("shopId")==61){desktop=true;break;}
+            }
+            if(desktop)confirmed.add(id);else pending.add(id);
+        }
+        if(!pending.isEmpty()){
+            String body=new JSONArray(pending).toString();
+            int[] shops={61,35,16};
+            List<java.util.concurrent.Future<JSONObject>> futures=new ArrayList<>(shops.length);
+            for(int shop:shops){
+                final String path="/lookup/shop/"+shop+"/id/v1";
+                futures.add(pool.submit(()->(JSONObject)pricing(path,"POST",key,body)));
+            }
+            IOException firstError=null;
+            for(java.util.concurrent.Future<JSONObject> future:futures){
+                try{
+                    JSONObject mapped=future.get();
+                    if(mapped==null)continue;
+                    for(Iterator<String> it=pending.iterator();it.hasNext();){
+                        String id=it.next();JSONArray ids=mapped.optJSONArray(id);
+                        if(ids!=null && ids.length()>0){confirmed.add(id);it.remove();}
+                    }
+                }catch(Exception ex){
+                    Throwable cause=ex instanceof java.util.concurrent.ExecutionException && ex.getCause()!=null?ex.getCause():ex;
+                    if(cause instanceof IOException && firstError==null)firstError=(IOException)cause;
+                }
+            }
+            if(confirmed.isEmpty() && firstError!=null)throw firstError;
+        }
+        JSONArray result=new JSONArray();
+        for(JSONObject game:Market.objects(games))if(confirmed.contains(game.optString("id")))result.put(game);
+        String term=TitleIndex.words(query);
+        if(term.length()>=2)cacheSearch(term,result);
+        return result;
+    }
+
+    JSONArray search(String query) throws Exception {
+        String key = pricingKey();
+        if (key.isEmpty() && !stagingProxy) throw new Failure(403,0,"Add a personal key in Account to search the full catalog.");
+        String term=TitleIndex.words(query);
+        if(term.length()<2)return new JSONArray();
+        JSONArray hit=cachedSearch(query);
+        if(hit!=null)return hit;
         JSONArray found=(JSONArray)pricing("/games/search/v1?results=25&title="+encode(query.trim()),"GET",key,null);
         JSONArray result=pcSearchResults(priceCatalog(found,key),key);
-        while(recent.length()>=16)recent.remove(0);
-        recent.put(new JSONObject().put("query",term).put("saved",now()).put("results",result));
-        store.write("searchCache",new JSONObject().put("generation",generation).put("entries",recent).toString());
+        cacheSearch(term,result);
         return result;
     }
 

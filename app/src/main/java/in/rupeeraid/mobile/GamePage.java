@@ -17,6 +17,7 @@ final class GamePage {
             {"series","Series"},{"subscriptions","Subscriptions"},{"giveaways","Giveaways"},{"about","About"},{"stats","Community"}};
     final String id;
     String tab="offers",offerMessage="";
+    boolean offersPending;
     private final MarketScreen screen;
     private final MainActivity a;
     private final MarketWidgets w;
@@ -77,9 +78,12 @@ final class GamePage {
         bindGameControls();
         paintContent();
     }
+    void refreshActions(){
+        if(actions!=null)bindActionButtons();
+    }
     private void bindGameControls(){
         LinearLayout head=offerHeader;
-        head.removeAllViews();actions.removeAllViews();
+        head.removeAllViews();
         JSONObject lead=Market.best(game,platform,selectedDrm);
         if(lead!=null){
             LinearLayout chips=w.row();w.pad(chips,0,8,0,0);head.addView(chips);
@@ -89,6 +93,10 @@ final class GamePage {
             if(lead.optInt("cut")>0){TextView cut=w.badge("−"+lead.optInt("cut")+"%",false);w.tierBadge(cut,tier,false);w.addBadge(chips,cut);}
         }
         heroShop.setText(Market.text(lead,"shop"));
+        bindActionButtons();
+    }
+    private void bindActionButtons(){
+        actions.removeAllViews();
         boolean wished=member("wishlist"),owned=member("library"),ignored=member("ignored");
         boolean notifying=a.gameRule(id)!=null;
         action(actions,wished?"heart-on":"heart",wished?"Wishlisted":"Wishlist",wished,()->change("wishlist",!wished));
@@ -316,7 +324,10 @@ final class GamePage {
                 open.setContentDescription("Open "+Market.text(row,"shop"));footer.addView(open,new LinearLayout.LayoutParams(-2,w.dp(44)));
             }
         }
-        if(!matched)line(content,selectedDrm.isEmpty()?Market.NO_PRICE:"No current offers match the selected DRM.",13,MUTED,false,8);
+        if(!matched){
+            if(selectedDrm.isEmpty() && offersPending)line(content,"Loading prices…",13,MUTED,false,8);
+            else line(content,selectedDrm.isEmpty()?Market.NO_PRICE:"No current offers match the selected DRM.",13,MUTED,false,8);
+        }
         if(!selectedDrm.isEmpty())return;
         for(Map.Entry<Integer,JSONObject> entry:storeRecords.entrySet()){
             if(displayed.contains(entry.getKey()))continue;
@@ -346,7 +357,8 @@ final class GamePage {
         ImageView art=w.artView();row.addView(art,new LinearLayout.LayoutParams(w.dp(63),w.dp(38)));w.art(art,item,"banner145","banner300","boxart");
         LinearLayout caption=w.column();w.pad(caption,9,0,2,0);row.addView(caption,w.flex());
         line(caption,Market.text(item,"title"),14,WHITE,true,0);JSONObject offer=Market.best(item,Market.ALL,selectedDrm);
-        line(caption,offer==null?Market.text(item,"type").toUpperCase(Locale.ROOT):money(offer.optLong("paise"))+"  ·  "+Market.text(offer,"shop"),12,MUTED,false,3);
+        String itemType=Market.text(item,"type");
+        line(caption,offer==null?("included".equals(itemType)?"Included":itemType.toUpperCase(Locale.ROOT)):money(offer.optLong("paise"))+"  ·  "+Market.text(offer,"shop"),12,MUTED,false,3);
         w.action(row,w.shape(PANEL,6),()->{if(external)a.open(Uri.parse("https://store.steampowered.com/"+steamPath+"/"));else screen.openRelated(item);});row.setContentDescription("Open "+Market.text(item,"title"));
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=w.dp(5);box.addView(row,lp);
     }
@@ -427,17 +439,28 @@ final class GamePage {
         offers();
         if(best==null && a.catalogAvailable())button(content,"Search other editions",()->screen.relatedSearch(GameCatalog.seriesQuery(Market.text(game,"title"))));
         List<JSONObject> catalog=Market.objects(relations==null?rowsFor("packs"):relations);
+        List<JSONObject> included=new ArrayList<>();
         List<JSONObject> packages=new ArrayList<>();
         if(relations==null)packages.addAll(Market.objects(rowsFor("memberships")));
-        Set<String> ids=new HashSet<>(),titles=new HashSet<>();
+        Set<String> ids=new HashSet<>(),titles=new HashSet<>(),includedIds=new HashSet<>();
         for(JSONObject item:packages){ids.add(Market.text(item,"id"));titles.add(GameCatalog.words(Market.text(item,"title")));}
-        boolean dlcHeading=false;
+        List<JSONObject> dlcs=new ArrayList<>();
         for(JSONObject item:catalog){
             if(!Market.pcEdition(item))continue;
-            if("dlc".equals(Market.text(item,"type"))){
-                if(!dlcHeading){line(content,"DLCs",17,WHITE,true,12);dlcHeading=true;}
-                gameRow(content,item);
+            String itemType=Market.text(item,"type");
+            if("included".equals(itemType)){
+                if(includedIds.add(Market.text(item,"id")))included.add(item);
+            }else if("dlc".equals(itemType)){
+                dlcs.add(item);
             }else if(!ids.contains(Market.text(item,"id")) && titles.add(GameCatalog.words(Market.text(item,"title"))))packages.add(item);
+        }
+        if(!included.isEmpty()){
+            line(content,"Included games ("+included.size()+")",17,WHITE,true,12);
+            for(JSONObject item:included)gameRow(content,item);
+        }
+        if(!dlcs.isEmpty()){
+            line(content,"DLCs",17,WHITE,true,12);
+            for(JSONObject item:dlcs)gameRow(content,item);
         }
         if(!packages.isEmpty()){
             line(content,"Packages",17,WHITE,true,12);
@@ -467,7 +490,7 @@ final class GamePage {
         LinearLayout tile=w.column();tile.setBackground(w.shape(PANEL,16));w.pad(tile,13,11,13,11);
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-1,1);lp.setMargins(row.getChildCount()==0?0:w.dp(5),w.dp(6),row.getChildCount()==0?w.dp(5):0,w.dp(6));row.addView(tile,lp);
         line(tile,name,13,MUTED,false,0);
-        boolean pending=amount<0 && loadingPriceHistory();
+        boolean pending=amount<0 && (loadingPriceHistory() || ("Current best".equals(name) && offersPending));
         line(tile,amount<0?(pending?"Loading…":"Unavailable"):money(amount),amount<0?13:21,amount<0?MUTED:color,true,3);
         line(tile,detail,11,MUTED,false,4);
     }

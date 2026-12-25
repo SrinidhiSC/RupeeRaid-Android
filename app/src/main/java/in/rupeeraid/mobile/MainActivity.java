@@ -24,6 +24,20 @@ import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     private final ExecutorService io=AlertJob.IO;
+    private final ExecutorService readIo=AlertJob.READ_IO;
+    private final Object snapshotLock=new Object();
+    private final java.util.Map<String,Long> listMutationSeq=new java.util.HashMap<>();
+    private final java.util.Map<String,PendingListChange> pendingListChanges=new java.util.HashMap<>();
+    private static final class PendingListChange {
+        final String list;
+        final JSONObject game;
+        final boolean add;
+        boolean basePresent;
+        JSONObject baseGame;
+        PendingListChange(String list,JSONObject game,boolean add,boolean basePresent,JSONObject baseGame){
+            this.list=list;this.game=game;this.add=add;this.basePresent=basePresent;this.baseGame=baseGame;
+        }
+    }
     private final Handler handler=new Handler(Looper.getMainLooper());
     private Vault vault;
     private MobileApi api;
@@ -307,7 +321,9 @@ public final class MainActivity extends Activity {
             }
             return snapshot;
         },snapshot->{
-            loadingFirstFeed=false;data=snapshot;note=Market.text(data,"warning");
+            loadingFirstFeed=false;
+            applyPendingListChanges(snapshot);
+            data=snapshot;note=Market.text(data,"warning");
             int retry=data.optInt("retryAfter");if(retry>0)pause(retry,data.optBoolean("proxyRetry"));
             if(force)screen.refreshDetails();
             screen.updated();if(force)screen.refreshSelectedPrices();reloadAlerts();
@@ -319,20 +335,20 @@ public final class MainActivity extends Activity {
         if(busy || backoff>now() || collection==null || collection.length()==0 || MobileApi.fresh(data.optLong("librarySaved"),now()))return;
         final JSONObject snapshot=data;
         run(()->{
-            JSONObject updated=new JSONObject(snapshot.toString()).put("library",api.library(collection)).put("librarySaved",now());
+            JSONObject updated=shallowSnapshot(snapshot).put("library",api.library(collection)).put("librarySaved",now());
             vault.write("snapshot",updated.toString());return updated;
-        },updated->{data=updated;screen.render(false);});
+        },updated->{applyPendingListChanges(updated);data=updated;screen.render(false);});
     }
     void detailPrices(JSONObject game){
         if(!catalogAvailable() || catalogRetryAt()>now())return;
-        io.execute(()->{
+        readIo.execute(()->{
             if(isDestroyed() || !signedIn)return;
             try{JSONObject item=api.detailPrices(game);runOnUiThread(()->{if(!isDestroyed() && signedIn)screen.detailResult(item);});}
             catch(Exception ex){runOnUiThread(()->{if(!isDestroyed())screen.offerError(game,ex instanceof MobileApi.Failure?ex.getMessage():"Couldn’t refresh offers. Showing saved prices.");});}
         });
     }
     void gameSection(JSONObject game,String tab,Consumer<JSONObject> done){
-        io.execute(()->{
+        readIo.execute(()->{
             if(isDestroyed() || !signedIn)return;
             JSONObject page;
             try{page=new GameCatalog(api,vault).load(game,tab);}
@@ -357,15 +373,43 @@ public final class MainActivity extends Activity {
             }).show();
         });
     }
-    void onlineSearch(String term,java.util.function.BooleanSupplier current,java.util.function.BiConsumer<JSONArray,String> done){
-        io.execute(()->{
-            JSONArray hits=null;String error="";
-            if(current.getAsBoolean())try{hits=api.search(term);}
-            catch(MobileApi.Failure e){error=e.getMessage();
+    void onlineSearch(String term,java.util.function.BooleanSupplier current,java.util.function.BiConsumer<JSONArray,String> partial,java.util.function.BiConsumer<JSONArray,String> done,Runnable onFinish){
+        readIo.execute(()->{
+            try{
+                if(!current.getAsBoolean())return;
+                JSONArray cached=api.cachedSearch(term);
+                if(cached!=null){
+                    final JSONArray hit=cached;
+                    runOnUiThread(()->{if(!isDestroyed())done.accept(hit,"");});
+                    return;
+                }
+                JSONArray titles=api.searchTitles(term);
+                if(!current.getAsBoolean())return;
+                JSONArray preliminary=new JSONArray();
+                for(JSONObject game:Market.objects(titles))if(Market.pcEdition(game))preliminary.put(game);
+                final JSONArray firstPass=preliminary;
+                runOnUiThread(()->{if(!isDestroyed() && current.getAsBoolean())partial.accept(firstPass,"Checking prices…");});
+
+                JSONArray priced=api.priceCatalog(titles);
+                if(!current.getAsBoolean())return;
+                JSONArray pricedPreliminary=new JSONArray();
+                for(JSONObject game:Market.objects(priced))if(Market.pcEdition(game))pricedPreliminary.put(game);
+                final JSONArray secondPass=pricedPreliminary;
+                runOnUiThread(()->{if(!isDestroyed() && current.getAsBoolean())partial.accept(secondPass,"");});
+
+                JSONArray filtered=api.filterPcSearchParallel(term,priced,AlertJob.LOOKUP_IO);
+                final JSONArray finalResult=filtered;
+                runOnUiThread(()->{if(!isDestroyed())done.accept(finalResult,"");});
+            }catch(MobileApi.Failure e){
+                String error=e.getMessage();
                 if(e.status==429)runOnUiThread(()->pause(e.retry,e.proxy));
-            }catch(Exception e){error="Catalog offline · showing saved matches";}
-            final JSONArray result=hits;final String message=error;
-            runOnUiThread(()->{if(!isDestroyed())done.accept(result,message);});
+                final String message=error;
+                runOnUiThread(()->{if(!isDestroyed())done.accept(null,message);});
+            }catch(Exception e){
+                runOnUiThread(()->{if(!isDestroyed())done.accept(null,"Catalog offline · showing saved matches");});
+            }finally{
+                runOnUiThread(()->{if(!isDestroyed())onFinish.run();});
+            }
         });
     }
     void changeRegion(String country) {
@@ -405,29 +449,125 @@ public final class MainActivity extends Activity {
             else notice(personal?"Personal key saved.":"Personal key removed.");
         });
     }
-    void changeList(JSONObject game,String list,boolean add){
-        if(busy)return;
-        if(backoff>now()){notice("Try again after the provider’s rate-limit window.");return;}
-        final JSONObject current=data;
-        run(()->{
-            api.changeList(list,game.getString("id"),add);
-            JSONObject updated=updateList(current,game,list,add);
-            if(list.equals("wishlist")){
-                PriceAlerts alerts=new PriceAlerts(vault);
-                JSONObject universal=alerts.document.optJSONObject("universal");
-                if(universal!=null && universal.optBoolean("enabled"))
-                    alerts.reconcileUniversal(updated.optJSONArray("wishlist"));
-                if(!add && !api.hasCatalogAccess() && alerts.rules.has(game.getString("id")))alerts.disable(game.getString("id"));
-                AlertJob.schedule(this,alerts.monitoring());
+    private JSONObject shallowSnapshot(JSONObject source) throws Exception {
+        synchronized(snapshotLock){
+            JSONObject copy=new JSONObject();
+            for(java.util.Iterator<String> it=source.keys();it.hasNext();){
+                String key=it.next();
+                copy.put(key,source.get(key));
             }
-            return updated;
-        },updated->{data=updated;note="Your IsThereAnyDeal list was updated.";screen.render(false);reloadAlerts();});
+            return copy;
+        }
+    }
+    private JSONArray updatedListArray(JSONArray current,JSONObject game,boolean add) throws Exception {
+        JSONArray next=new JSONArray();
+        String id=game.getString("id");
+        for(JSONObject item:Market.objects(current))if(!id.equals(item.optString("id")))next.put(item);
+        if(add)next.put(game);
+        return next;
+    }
+    private JSONObject findInList(JSONObject target,String list,String id){
+        for(JSONObject item:Market.objects(target.optJSONArray(list)))if(id.equals(item.optString("id")))return item;
+        return null;
+    }
+    private void replaceListSection(JSONObject target,String list,JSONObject game,boolean add) throws Exception {
+        synchronized(snapshotLock){
+            target.put(list,updatedListArray(target.optJSONArray(list),game,add));
+        }
+    }
+    private void applyPendingListChanges(JSONObject snapshot){
+        for(PendingListChange change:pendingListChanges.values()){
+            try{replaceListSection(snapshot,change.list,change.game,change.add);}catch(Exception ignored){}
+        }
+    }
+    void changeList(JSONObject game,String list,boolean add){
+        if(backoff>now()){notice("Try again after the provider’s rate-limit window.");return;}
+        final String id=Market.text(game,"id");
+        if(id.isEmpty())return;
+        final String key=list+":"+id;
+        final JSONObject previous=findInList(data,list,id);
+        final long seq;
+        final PendingListChange currentPending;
+        synchronized(listMutationSeq){
+            PendingListChange existing=pendingListChanges.get(key);
+            boolean basePresent=existing!=null?existing.basePresent:(previous!=null);
+            JSONObject baseGame=existing!=null?existing.baseGame:previous;
+            seq=listMutationSeq.getOrDefault(key,0L)+1L;
+            listMutationSeq.put(key,seq);
+            currentPending=new PendingListChange(list,game,add,basePresent,baseGame);
+            pendingListChanges.put(key,currentPending);
+        }
+        try{replaceListSection(data,list,game,add);}catch(Exception ignored){}
+        note="";
+        screen.listUpdated(id);
+        io.execute(()->{
+            synchronized(listMutationSeq){
+                if(listMutationSeq.getOrDefault(key,0L)!=seq)return;
+            }
+            try{
+                api.changeList(list,id,add);
+                JSONObject snapshotToSave=updateList(data,game,list,add);
+                if(list.equals("wishlist")){
+                    PriceAlerts alerts=new PriceAlerts(vault);
+                    JSONObject universal=alerts.document.optJSONObject("universal");
+                    if(universal!=null && universal.optBoolean("enabled"))
+                        alerts.reconcileUniversal(snapshotToSave.optJSONArray("wishlist"));
+                    if(!add && !api.hasCatalogAccess() && alerts.rules.has(id))alerts.disable(id);
+                    AlertJob.schedule(this,alerts.monitoring());
+                }
+                runOnUiThread(()->{
+                    if(isDestroyed())return;
+                    boolean latest;
+                    synchronized(listMutationSeq){
+                        PendingListChange active=pendingListChanges.get(key);
+                        if(active!=null){
+                            active.basePresent=add;
+                            active.baseGame=add?game:null;
+                        }
+                        latest=listMutationSeq.getOrDefault(key,0L)==seq;
+                        if(latest)pendingListChanges.remove(key);
+                    }
+                    if(latest){
+                        note="Your IsThereAnyDeal list was updated.";
+                        screen.status();
+                        if(list.equals("wishlist"))reloadAlerts();
+                    }
+                });
+            }catch(Exception e){
+                runOnUiThread(()->{
+                    if(isDestroyed())return;
+                    boolean latest,restorePresent=false;
+                    JSONObject restoreGame=null;
+                    synchronized(listMutationSeq){
+                        PendingListChange active=pendingListChanges.get(key);
+                        latest=listMutationSeq.getOrDefault(key,0L)==seq;
+                        if(latest){
+                            restorePresent=active!=null?active.basePresent:!add;
+                            restoreGame=active!=null && active.baseGame!=null?active.baseGame:game;
+                            pendingListChanges.remove(key);
+                        }
+                    }
+                    if(latest){
+                        try{replaceListSection(data,list,restoreGame!=null?restoreGame:game,restorePresent);}catch(Exception ignored){}
+                        if(e instanceof MobileApi.Failure){
+                            MobileApi.Failure failure=(MobileApi.Failure)e;
+                            note=failure.getMessage();
+                            if(failure.retry>0)pause(failure.retry,failure.proxy);
+                            if(failure.status==401 && signedIn)note="Your session needs attention. Reconnect IsThereAnyDeal in Account. Your saved lists are available.";
+                            if(failure instanceof MobileApi.Consent && signedIn)permissionDialog(((MobileApi.Consent)failure).scope);
+                            if(failure.status==409 && signedIn && !vault.read("nextSession").isEmpty())switchSessionDialog();
+                        }else note="Couldn’t update your IsThereAnyDeal list. Changes were reverted.";
+                        screen.listUpdated(id);
+                    }
+                });
+            }
+        });
     }
     private JSONObject updateList(JSONObject current,JSONObject game,String list,boolean add) throws Exception{
-        JSONObject updated=new JSONObject(current.toString());JSONArray next=new JSONArray();String id=game.getString("id");
-        for(JSONObject item:Market.objects(updated.optJSONArray(list)))if(!id.equals(item.optString("id")))next.put(item);
-        if(add)next.put(game);
-        updated.put(list,next);vault.write("snapshot",updated.toString());return updated;
+        JSONObject updated=shallowSnapshot(current);
+        updated.put(list,updatedListArray(updated.optJSONArray(list),game,add));
+        vault.write("snapshot",updated.toString());
+        return updated;
     }
     private JSONObject readAlerts(){
         try{
@@ -598,6 +738,7 @@ public final class MainActivity extends Activity {
         AlertJob.schedule(this,false);
     }
     private void resetDisplay(boolean connected){
+        synchronized(listMutationSeq){listMutationSeq.clear();pendingListChanges.clear();}
         getSystemService(android.app.NotificationManager.class).cancelAll();signedIn=connected;personal=false;
         lastAutoAttempt=0;data=new JSONObject();alertState=new JSONObject();screen.reset();screen.render(false);
     }
