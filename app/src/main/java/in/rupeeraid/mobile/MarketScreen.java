@@ -1061,6 +1061,16 @@ final class MarketScreen {
             prefs.edit().putString("startupTab",routes[Arrays.asList(labels).indexOf(choice)]).apply();render(false);
         }));
         settingSwitch(appearance,"Compact deal rows","Show smaller covers and tighter spacing","compactRows",false);
+        float currentScale=MainActivity.displayScale(a);
+        String scaleLabel=MainActivity.displayScaleLabel(currentScale);
+        detailRow(appearance,"Display & text size",scaleLabel,"Scale text, buttons, icons and spacing together",WHITE,()->chooseOption(
+                "Display & text size",scaleLabel,MainActivity.DISPLAY_SCALE_LABELS,choice->{
+                    int index=Arrays.asList(MainActivity.DISPLAY_SCALE_LABELS).indexOf(choice);
+                    if(index<0)return;
+                    float next=MainActivity.DISPLAY_SCALES[index];
+                    if(Math.abs(next-currentScale)<.001f)return;
+                    prefs.edit().putFloat("displayScale",next).apply();a.recreate();
+                }));
         settingSwitch(appearance,"Tap feedback","Feel a short vibration when selecting an action","haptics",false);
         settingSwitch(appearance,"Reduce motion","Use simpler transitions","reduceMotion",false);
         settingSwitch(appearance,"High refresh rate","Use the fastest supported display mode","highRefresh",true);

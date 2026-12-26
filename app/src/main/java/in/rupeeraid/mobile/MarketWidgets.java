@@ -59,8 +59,8 @@ final class MarketWidgets {
     private final Typeface display,body,mono;
     MarketWidgets(Context context) {
         this.context=context;
-        display=context.getResources().getFont(R.font.space_grotesk_semibold);
-        body=context.getResources().getFont(R.font.plus_jakarta_sans_regular);
+        display=context.getResources().getFont(R.font.space_grotesk_bold);
+        body=context.getResources().getFont(R.font.plus_jakarta_static_regular);
         mono=context.getResources().getFont(R.font.jetbrains_mono_semibold);
     }
     static boolean motion(Context context){
@@ -75,7 +75,6 @@ final class MarketWidgets {
         TextView v=new TextView(context);
         v.setText(label);v.setTextSize(size);v.setTextColor(color);v.setIncludeFontPadding(false);
         v.setTypeface(bold?display:body);
-        if(bold)v.setFontVariationSettings("'wght' 700");
         v.setFontFeatureSettings("tnum");
         if(bold && size>=18)v.setLetterSpacing(-.025f);
         return v;

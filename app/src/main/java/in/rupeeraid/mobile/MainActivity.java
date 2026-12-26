@@ -56,6 +56,36 @@ public final class MainActivity extends Activity {
         public void run(){screen.clock();handler.postDelayed(this,1000);}
     };
 
+    static final float[] DISPLAY_SCALES={.85f,.92f,1f,1.08f};
+    static final String[] DISPLAY_SCALE_LABELS={"Small (85%)","Compact (92%)","Default (100%)","Large (108%)"};
+    static float displayScale(Context context){
+        float raw=context.getSharedPreferences("appearance",0).getFloat("displayScale",1f);
+        if(Float.isNaN(raw) || Float.isInfinite(raw))return 1f;
+        for(float option:DISPLAY_SCALES)if(Math.abs(raw-option)<.001f)return option;
+        return 1f;
+    }
+    static String displayScaleLabel(float scale){
+        for(int i=0;i<DISPLAY_SCALES.length;i++)if(Math.abs(scale-DISPLAY_SCALES[i])<.001f)return DISPLAY_SCALE_LABELS[i];
+        return DISPLAY_SCALE_LABELS[2];
+    }
+
+    @Override protected void attachBaseContext(Context base){
+        super.attachBaseContext(base);
+        float scale=displayScale(base);
+        if(Math.abs(scale-1f)<.001f)return;
+        android.content.res.Configuration current=base.getResources().getConfiguration();
+        int baseDpi=current.densityDpi>0?current.densityDpi:base.getResources().getDisplayMetrics().densityDpi;
+        if(baseDpi<=0)return;
+        int newDpi=Math.max(120,Math.round(baseDpi*scale));
+        float factor=(float)baseDpi/newDpi;
+        android.content.res.Configuration override=new android.content.res.Configuration();
+        override.densityDpi=newDpi;
+        if(current.screenWidthDp>0)override.screenWidthDp=Math.round(current.screenWidthDp*factor);
+        if(current.screenHeightDp>0)override.screenHeightDp=Math.round(current.screenHeightDp*factor);
+        if(current.smallestScreenWidthDp>0)override.smallestScreenWidthDp=Math.round(current.smallestScreenWidthDp*factor);
+        applyOverrideConfiguration(override);
+    }
+
     @Override public void onCreate(Bundle saved) {
         android.content.SharedPreferences appearance=getSharedPreferences("appearance",0);
         boolean black=appearance.getBoolean("blackCanvas","AMOLED".equals(appearance.getString("theme","Midnight")));
