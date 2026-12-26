@@ -19,15 +19,19 @@ final class DealFeed extends BaseAdapter {
     private final String platform;
     private final java.util.Set<String> drm;
     private final java.util.Map<JSONObject,RowData> rendered=new java.util.IdentityHashMap<>();
+    private final java.util.Map<JSONObject,String[]> libraryArt=new java.util.IdentityHashMap<>();
     private static final class RowData{
         final JSONObject offer;
-        final String art,thumbnail,price,original;
+        final String art,fallback,price,original,shop;
+        final long updatedEpoch;
         final Market.LowPeriod period;
         RowData(JSONObject game,String platform,java.util.Set<String> drm){
             art=Market.art(game,"banner300","banner145","banner400","boxart");
-            thumbnail=Market.art(game,"banner145");
+            fallback=Market.art(game,"banner145");
             offer=Market.best(game,platform,drm);period=Market.lowPeriod(offer);
             price=offer==null?"—":money(offer.optLong("paise"));
+            shop=offer==null?"":Market.text(offer,"shop");
+            updatedEpoch=offer==null?-1:epochSeconds(Market.text(offer,"updated"));
             original=offer!=null && offer.has("regular")?"Original "+money(offer.optLong("regular")):"Original price unavailable";
         }
     }
@@ -95,7 +99,12 @@ final class DealFeed extends BaseAdapter {
                 games[i]=game;
                 tiles[i].setVisibility(VISIBLE);
                 tiles[i].setClickable(true);
-                w.art(arts[i],game,"banner400","banner300","boxart");
+                String[] urls=libraryArt.get(game);
+                if(urls==null){
+                    urls=new String[]{Market.art(game,"banner400","banner300","boxart"),Market.art(game,"banner300","banner145")};
+                    libraryArt.put(game,urls);
+                }
+                w.artUrl(arts[i],urls[0],urls[1]);
                 titles[i].setText(Market.text(game,"title"));
             }
         }
@@ -136,6 +145,7 @@ final class DealFeed extends BaseAdapter {
         final FrameLayout alert;
         final Icon bellOff,bellOn;
         final android.graphics.drawable.Drawable alertBgOff,alertBgOn;
+        final int artWidth,artHeight;
         boolean alertActive;
         JSONObject game;
         DealRow() {
@@ -149,8 +159,9 @@ final class DealFeed extends BaseAdapter {
             bar.setClipToOutline(true);
             int width=w.context.getResources().getConfiguration().screenWidthDp;
             art=w.artView();
-            int artWidth=w.dp(Math.min(compact?124:158,Math.round(width*(compact?.31f:.36f))));
-            bar.setMinimumHeight(Math.round(artWidth*215f/460f));
+            artWidth=w.dp(Math.min(compact?124:158,Math.round(width*(compact?.31f:.36f))));
+            artHeight=Math.round(artWidth*215f/460f);
+            bar.setMinimumHeight(artHeight);
             bar.addView(art,new LayoutParams(artWidth,LayoutParams.MATCH_PARENT));
             LinearLayout info=w.column();w.pad(info,10,5,6,5);bar.addView(info,w.flex());
             title=w.text("",15,WHITE,true);w.ellipsis(title,2);info.addView(title);
@@ -182,7 +193,7 @@ final class DealFeed extends BaseAdapter {
             if(display==null || display.offer!=null && !Market.active(display.offer,System.currentTimeMillis()/1000)){
                 display=new RowData(game,platform,drm);rendered.put(game,display);
             }
-            w.rowArt(art,display.art,display.thumbnail);
+            w.rowArt(art,display.art,display.fallback,artWidth,artHeight);
             JSONObject offer=display.offer;
             alert.setVisibility(wishlist?VISIBLE:GONE);
             if(wishlist){
@@ -201,13 +212,13 @@ final class DealFeed extends BaseAdapter {
                 metadata.setText(loading?"Loading prices…":Market.NO_PRICE);price.setText(loading?"…":"—");w.priceStyle(price,Market.LowPeriod.NONE);price.setTextColor(MUTED);
                 marks.setVisibility(GONE);
             }else{
-                String age=age(Market.text(offer,"updated"));
+                String age=ageFromEpoch(display.updatedEpoch);
                 if(wishlist){
                     boolean regular=offer.has("regular");
                     metadata.setText(display.original);
                     if(regular && offer.optLong("regular")>offer.optLong("paise"))
                         metadata.setPaintFlags(metadata.getPaintFlags() | android.graphics.Paint.STRIKE_THRU_TEXT_FLAG);
-                }else metadata.setText(Market.text(offer,"shop")+(age.isEmpty()?"":"  ·  "+age));
+                }else metadata.setText(display.shop+(age.isEmpty()?"":"  ·  "+age));
                 price.setText(display.price);Market.LowPeriod tier=display.period;
                 boolean marked=tier!=Market.LowPeriod.NONE;w.priceStyle(price,tier);
                 low.setText(tier.badge);low.setContentDescription(tier.description);w.tierBadge(low,tier,true);low.setVisibility(marked?VISIBLE:GONE);

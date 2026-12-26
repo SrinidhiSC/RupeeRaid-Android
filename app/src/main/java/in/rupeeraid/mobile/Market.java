@@ -57,6 +57,7 @@ final class Market {
         JSONObject assets = game.optJSONObject("assets");
         for (String size : sizes) {
             String value = text(assets,size);
+            if(!value.startsWith("https://"))continue;
             try {
                 URI uri = URI.create(value);
                 if ("https".equals(uri.getScheme()) && ("assets.isthereanydeal.com".equals(uri.getHost()) || "cdn.isthereanydeal.com".equals(uri.getHost()))

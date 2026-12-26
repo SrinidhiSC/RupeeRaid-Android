@@ -145,7 +145,7 @@ final class MarketWidgets {
     private RequestBuilder<Drawable> artwork(ImageView view,String url) {
         boolean cache=context.getSharedPreferences("appearance",0).getBoolean("cacheImages",true);
         return Glide.with(view).load(url).diskCacheStrategy(cache
-                ? com.bumptech.glide.load.engine.DiskCacheStrategy.DATA
+                ? com.bumptech.glide.load.engine.DiskCacheStrategy.ALL
                 : com.bumptech.glide.load.engine.DiskCacheStrategy.NONE);
     }
     void addBadge(LinearLayout row, TextView badge) {
@@ -175,52 +175,70 @@ final class MarketWidgets {
             }
         }).into(view);
     }
-    void rowArt(ImageView view,String url,String thumbnail){
+    void rowArt(ImageView view,String url,String fallback,int width,int height){
         view.setScaleType(ImageView.ScaleType.FIT_CENTER);
         if(url.equals(view.getTag()))return;
         view.setTag(url);
         RequestBuilder<Drawable> request=artwork(view,url.isEmpty()?null:url)
                 .fitCenter().dontAnimate().placeholder(R.drawable.art_placeholder).error(R.drawable.art_placeholder);
-        if(!thumbnail.isEmpty() && !url.equals(thumbnail)){
-            RequestBuilder<Drawable> small=artwork(view,thumbnail).fitCenter().dontAnimate();
-            request.thumbnail(small).error(small.clone().error(R.drawable.art_placeholder));
+        if(width>0 && height>0)request=request.override(width,height);
+        if(!fallback.isEmpty() && !url.equals(fallback)){
+            RequestBuilder<Drawable> backup=artwork(view,fallback).fitCenter().dontAnimate().error(R.drawable.art_placeholder);
+            if(width>0 && height>0)backup=backup.override(width,height);
+            request=request.error(backup);
         }
         request.into(view);
     }
     void art(ImageView view,JSONObject game,String... sizes) {
-        String url=Market.art(game,sizes);
+        artUrl(view,Market.art(game,sizes),Market.art(game,"banner300","banner145"));
+    }
+    void artUrl(ImageView view,String url,String fallback) {
         if(url.equals(view.getTag()))return;
         view.setTag(url);
-        RequestBuilder<Drawable> request=artwork(view,url.isEmpty()?null:url).centerCrop()
-                .placeholder(R.drawable.art_placeholder).fallback(R.drawable.art_placeholder).error(R.drawable.art_placeholder)
-                .transition(DrawableTransitionOptions.withCrossFade(140));
-        if(!motion(context))request.dontAnimate();
-        String smaller=Market.art(game,"banner145","banner300");
-        boolean portrait=sizes.length>0 && sizes[0].equals("boxart") && url.equals(Market.art(game,"boxart"));
-        if(!portrait && !url.isEmpty() && !smaller.isEmpty() && !smaller.equals(url)){
-            RequestBuilder<Drawable> thumbnail=artwork(view,smaller).centerCrop();
-            request.thumbnail(thumbnail).error(thumbnail.clone().error(R.drawable.art_placeholder));
+        RequestBuilder<Drawable> request=artwork(view,url.isEmpty()?null:url).centerCrop().dontAnimate()
+                .placeholder(R.drawable.art_placeholder).fallback(R.drawable.art_placeholder).error(R.drawable.art_placeholder);
+        if(!url.isEmpty() && !fallback.isEmpty() && !fallback.equals(url)){
+            request=request.error(artwork(view,fallback).centerCrop().dontAnimate().error(R.drawable.art_placeholder));
         }
         request.into(view);
     }
+    private static final class CachedMoneyFormat {
+        final String country,currency;
+        final NumberFormat format;
+        CachedMoneyFormat(String country,String currency,NumberFormat format){
+            this.country=country;this.currency=currency;this.format=format;
+        }
+    }
+    private static final ThreadLocal<CachedMoneyFormat> MONEY_FORMAT=new ThreadLocal<>();
     static String money(long paise) {
         if(paise==0)return "Free";
         PricingRegion region=PricingRegion.current;
-        NumberFormat f=NumberFormat.getCurrencyInstance(new Locale("en",region.country));
-        try { f.setCurrency(java.util.Currency.getInstance(region.currency)); }
-        catch (IllegalArgumentException unknown) { return region.currency+" "+java.math.BigDecimal.valueOf(paise,2).toPlainString(); }
-        f.setMaximumFractionDigits(paise%100==0?0:2);f.setMinimumFractionDigits(paise%100==0?0:2);
+        CachedMoneyFormat cached=MONEY_FORMAT.get();
+        if(cached==null || !region.country.equals(cached.country) || !region.currency.equals(cached.currency)){
+            NumberFormat f=NumberFormat.getCurrencyInstance(new Locale("en",region.country));
+            try { f.setCurrency(java.util.Currency.getInstance(region.currency)); }
+            catch (IllegalArgumentException unknown) { return region.currency+" "+java.math.BigDecimal.valueOf(paise,2).toPlainString(); }
+            cached=new CachedMoneyFormat(region.country,region.currency,f);
+            MONEY_FORMAT.set(cached);
+        }
+        NumberFormat f=cached.format;
+        int digits=paise%100==0?0:2;
+        f.setMaximumFractionDigits(digits);f.setMinimumFractionDigits(digits);
         return f.format(paise/100.0);
     }
-    static String age(String value) {
-        try{
-            long sec=Math.max(0,Instant.now().getEpochSecond()-Instant.parse(value).getEpochSecond());
-            if(sec<60)return "Just now";
-            if(sec<3600)return sec/60+"m ago";
-            if(sec<86400)return sec/3600+"h ago";
-            return sec/86400+"d ago";
-        }catch(RuntimeException ex){return "";}
+    static long epochSeconds(String value) {
+        if(value==null || value.isEmpty())return -1;
+        try{return Instant.parse(value).getEpochSecond();}catch(RuntimeException ex){return -1;}
     }
+    static String ageFromEpoch(long epochSec) {
+        if(epochSec<0)return "";
+        long sec=Math.max(0,System.currentTimeMillis()/1000-epochSec);
+        if(sec<60)return "Just now";
+        if(sec<3600)return sec/60+"m ago";
+        if(sec<86400)return sec/3600+"h ago";
+        return sec/86400+"d ago";
+    }
+    static String age(String value) { return ageFromEpoch(epochSeconds(value)); }
 
     View loadingRows(String label){
         View skeleton=new LoadingRows(context,motion(context),false);

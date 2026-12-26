@@ -7,7 +7,7 @@ def publicId = providers.environmentVariable('ISTHEREANYDEAL_CLIENT_ID').getOrEl
     idLine == null ? '' : idLine.substring(idLine.indexOf('=') + 1).trim().replaceAll(/^['"]|['"]$/, ''))
 if (!(publicId ==~ /[A-Za-z0-9._~-]*/)) throw new GradleException('Invalid public IsThereAnyDeal client ID')
 def stagingProxy = providers.gradleProperty('rupeeRaidStagingProxy').map { it == 'true' }.getOrElse(false)
-def stagingVersion = providers.gradleProperty('rupeeRaidVersionCode').map { Integer.parseInt(it) }.getOrElse(42)
+def stagingVersion = providers.gradleProperty('rupeeRaidVersionCode').map { Integer.parseInt(it) }.getOrElse(43)
 
 android {
     namespace 'in.rupeeraid.mobile'
@@ -16,8 +16,8 @@ android {
         applicationId 'in.rupeeraid.mobile'
         minSdk 26
         targetSdk 35
-        versionCode stagingProxy ? stagingVersion : 42
-        versionName '2.4.0'
+        versionCode stagingProxy ? stagingVersion : 43
+        versionName '2.4.1'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         buildConfigField 'String', 'ITAD_CLIENT_ID', '"' + publicId + '"'
         buildConfigField 'boolean', 'ITAD_STAGING_PROXY', stagingProxy.toString()

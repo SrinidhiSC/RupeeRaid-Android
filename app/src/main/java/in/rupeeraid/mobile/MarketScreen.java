@@ -284,6 +284,16 @@ final class MarketScreen {
         }
         render(false);
     }
+    private void cancelImages(View view){
+        if(view==null || a.isDestroyed())return;
+        if(view instanceof ImageView && view.getTag() instanceof String){
+            com.bumptech.glide.Glide.with(a).clear(view);
+            view.setTag(null);
+        }else if(view instanceof ViewGroup){
+            ViewGroup group=(ViewGroup)view;
+            for(int i=0;i<group.getChildCount();i++)cancelImages(group.getChildAt(i));
+        }
+    }
     void render(boolean transition){
         if(a.ready && splashElapsed)finishSplash();
         if(!transition && a.signedIn && selected!=null && gamePage!=null && headerMode.equals("game")){
@@ -292,7 +302,7 @@ final class MarketScreen {
         if(selected!=null && gamePage!=null)gamePage.remember();
         if(a.ready && a.signedIn && !restoredId.isEmpty()){selected=findGame(restoredId);restoredId="";}
         if(settingsScroll!=null){settingsOffset="settings".equals(section)?settingsScroll.getScrollY():0;settingsScroll=null;}
-        remember();shelf=null;list=null;refreshAction=null;stage.removeAllViews();
+        remember();cancelImages(stage);shelf=null;list=null;refreshAction=null;stage.removeAllViews();
         int intro=a.accountPrefs().getInt("introStep",0);
         boolean keyStep=a.signedIn && !a.catalogAvailable() && intro==1;
         setupKey=null;
