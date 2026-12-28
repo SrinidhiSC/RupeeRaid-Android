@@ -330,6 +330,8 @@ final class MarketWidgets {
                 case "refresh": d="M20 9a8 8 0 1 0 .3 6 M20 3v6h-6";break;
                 case "check": d="M5 12.5l4.5 4.5L19 7";break;
                 case "external": d="M7 17L17 7 M8 7h9v9";break;
+                case "clock": d="M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0z M12 7v5l3.5 2";break;
+                case "tag": d="M3 5a2 2 0 0 1 2-2h6l9 9-7 7-9-9V5z M8 8h.01";break;
                 default: d="M4 12h16";
             }
             path=PathParser.createPathFromPathData(d);

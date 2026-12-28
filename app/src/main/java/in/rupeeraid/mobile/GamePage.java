@@ -326,9 +326,9 @@ final class GamePage {
             LinearLayout.LayoutParams boxLp=new LinearLayout.LayoutParams(-1,-2);boxLp.topMargin=w.dp(8);
             content.addView(box,boxLp);
 
-            // Row 1: Store name + inline status chips on left; old price, cut, current price on right
-            LinearLayout top=w.row();top.setGravity(Gravity.CENTER_VERTICAL);box.addView(top);
-            LinearLayout leftWrap=w.row();leftWrap.setGravity(Gravity.CENTER_VERTICAL);
+            // Row 1: Store name + wrapping status chips on left; old price, cut, current price anchored top-right
+            LinearLayout top=w.row();top.setGravity(Gravity.TOP);box.addView(top);
+            WrapLayout leftWrap=new WrapLayout(a,w.dp(6),w.dp(4));
             TextView storeTv=w.text(shopName,14.5f,WHITE,true);w.ellipsis(storeTv,1);
             leftWrap.addView(storeTv);
 
@@ -336,26 +336,20 @@ final class GamePage {
                 String tierLabel=period==Market.LowPeriod.ALL_TIME||period==Market.LowPeriod.NEAR_ALL?"All-time low"
                         :period==Market.LowPeriod.YEAR?"1Y low":"3M low";
                 int tc=lowColor(period);
-                TextView pill=miniPill(tierLabel,androidx.core.graphics.ColorUtils.blendARGB(PANEL,tc,.18f),tc,0);
-                LinearLayout.LayoutParams pl=new LinearLayout.LayoutParams(-2,-2);pl.setMarginStart(w.dp(6));
-                leftWrap.addView(pill,pl);
+                leftWrap.addView(miniPill(tierLabel,androidx.core.graphics.ColorUtils.blendARGB(PANEL,tc,.18f),tc,0));
             }
             if(verified && Market.storeLow(row)){
-                TextView pill=miniPill("Store low",DARK_GREEN,GREEN,0);
-                LinearLayout.LayoutParams pl=new LinearLayout.LayoutParams(-2,-2);pl.setMarginStart(w.dp(5));
-                leftWrap.addView(pill,pl);
+                leftWrap.addView(miniPill("Store low",DARK_GREEN,GREEN,0));
             }
             String drm=names(row.optJSONArray("drm"));
             String drmChip=compactDrmChip(shopName,drm);
             if(!drmChip.isEmpty() && period==Market.LowPeriod.NONE){
-                TextView pill=miniPill(drmChip,ACCENT_SURFACE,LILAC,0);
-                LinearLayout.LayoutParams pl=new LinearLayout.LayoutParams(-2,-2);pl.setMarginStart(w.dp(6));
-                leftWrap.addView(pill,pl);
+                leftWrap.addView(miniPill(drmChip,ACCENT_SURFACE,LILAC,0));
             }
             top.addView(leftWrap,w.flex());
 
             LinearLayout priceRight=w.row();priceRight.setGravity(Gravity.CENTER_VERTICAL);
-            priceRight.setPadding(w.dp(6),0,0,0);
+            priceRight.setPadding(w.dp(8),0,0,0);
             if(verified && row.optInt("cut")>0){
                 TextView regular=w.text(money(row.optLong("regular")),11,MUTED,false);
                 regular.setPaintFlags(regular.getPaintFlags()|android.graphics.Paint.STRIKE_THRU_TEXT_FLAG);
@@ -428,6 +422,7 @@ final class GamePage {
     }
     private TextView miniPill(String label,int bg,int fg,int stroke){
         TextView v=w.text(label,9.5f,fg,true);
+        v.setSingleLine(true);
         w.pad(v,6,2,6,2);v.setGravity(Gravity.CENTER);
         v.setBackground(w.bordered(bg,stroke,stroke==0?0:1,5));
         return v;
@@ -803,16 +798,31 @@ final class GamePage {
             line(descCard,"No description available.",12.5f,MUTED,false,6);
         }
 
-        // Ratings box kept unchanged as requested
-        List<JSONObject> reviews=Market.objects(info.optJSONArray("reviews"));
-        HorizontalScrollView strip=new HorizontalScrollView(a);strip.setHorizontalScrollBarEnabled(false);
-        LinearLayout scores=w.row();strip.addView(scores);
-        for(JSONObject r:reviews)if(validScore(r))rating(scores,r,false);
-        if(scores.getChildCount()>0){
-            line(content,"Ratings",15,WHITE,true,14);w.pad(strip,0,6,0,0);content.addView(strip);
+        // Ratings 2x2 tinted cards matching concept layout
+        List<JSONObject> validReviews=new ArrayList<>();
+        for(JSONObject r:Market.objects(info.optJSONArray("reviews")))if(validScore(r))validReviews.add(r);
+        if(!validReviews.isEmpty()){
+            line(content,"Ratings",15,WHITE,true,16);
+            LinearLayout gridRow=null;
+            for(int i=0;i<validReviews.size();i++){
+                if(i%2==0){
+                    gridRow=w.row();
+                    LinearLayout.LayoutParams rLp=new LinearLayout.LayoutParams(-1,-2);
+                    rLp.topMargin=w.dp(i==0?8:9);
+                    content.addView(gridRow,rLp);
+                }
+                LinearLayout tile=ratingCard(validReviews.get(i));
+                LinearLayout.LayoutParams tLp=new LinearLayout.LayoutParams(0,-1,1);
+                if(i%2==1)tLp.setMarginStart(w.dp(9));
+                gridRow.addView(tile,tLp);
+            }
+            if(validReviews.size()%2==1 && gridRow!=null){
+                LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(0,0,1);sp.setMarginStart(w.dp(9));
+                gridRow.addView(new View(a),sp);
+            }
         }
 
-        // HowLongToBeat card with proportional colored bars
+        // HowLongToBeat header with clock icon + proportional colored bars card
         JSONObject times=detail==null?null:detail.optJSONObject("hltb");
         String[] fields={"main","extra","complete","all"};
         String[] labels={"Main story","Main + sides","Completionist","All styles"};
@@ -821,8 +831,13 @@ final class GamePage {
         for(String f:fields)if(times!=null)maxSec=Math.max(maxSec,times.optLong(f,0));
         if(times!=null && maxSec>0){
             LinearLayout hHeader=w.row();hHeader.setGravity(Gravity.CENTER_VERTICAL);
-            w.pad(hHeader,0,16,0,6);content.addView(hHeader);
-            hHeader.addView(w.text("HowLongToBeat",15,WHITE,true),w.flex());
+            w.pad(hHeader,0,16,0,7);content.addView(hHeader);
+            LinearLayout hTitleWrap=w.row();hTitleWrap.setGravity(Gravity.CENTER_VERTICAL);
+            Icon clockIcon=new Icon(a,"clock",LILAC);
+            LinearLayout.LayoutParams clLp=new LinearLayout.LayoutParams(w.dp(15),w.dp(15));clLp.setMarginEnd(w.dp(6));
+            hTitleWrap.addView(clockIcon,clLp);
+            hTitleWrap.addView(w.text("HowLongToBeat",15,WHITE,true));
+            hHeader.addView(hTitleWrap,w.flex());
             hHeader.addView(w.text("Avg. playtime",11,MUTED,false));
 
             LinearLayout hCard=w.column();
@@ -860,7 +875,7 @@ final class GamePage {
         String relDate=Market.text(info,"releaseDate");
         String devPub=names(info.optJSONArray("developers"));
         String publisher=names(info.optJSONArray("publishers"));
-        String devPubDisplay=devPub.isEmpty()?publisher:(publisher.isEmpty()||devPub.equalsIgnoreCase(publisher)?devPub:devPub+" · "+publisher);
+        String devPubDisplay=formatDevPublisher(devPub,publisher);
 
         List<String> tagList=new ArrayList<>();
         JSONArray rawTags=info.optJSONArray("tags");
@@ -899,16 +914,25 @@ final class GamePage {
                 if(!relDate.isEmpty() || !devPubDisplay.isEmpty()){
                     View div=new View(a);div.setBackgroundColor(LINE);
                     LinearLayout.LayoutParams dvLp=new LinearLayout.LayoutParams(-1,w.dp(1));
-                    dvLp.topMargin=w.dp(11);dvLp.bottomMargin=w.dp(10);
+                    dvLp.topMargin=w.dp(12);dvLp.bottomMargin=w.dp(11);
                     metaCard.addView(div,dvLp);
                 }
-                line(metaCard,"Tags & Features",11,MUTED,true,0);
-                WrapLayout chips=new WrapLayout(a,w.dp(6),w.dp(6));
-                LinearLayout.LayoutParams chLp=new LinearLayout.LayoutParams(-1,-2);chLp.topMargin=w.dp(8);
+                LinearLayout tagHead=w.row();tagHead.setGravity(Gravity.CENTER_VERTICAL);
+                Icon tagIcon=new Icon(a,"tag",LILAC);
+                LinearLayout.LayoutParams tiLp=new LinearLayout.LayoutParams(w.dp(13),w.dp(13));tiLp.setMarginEnd(w.dp(6));
+                tagHead.addView(tagIcon,tiLp);
+                tagHead.addView(w.text("Tags & Features",11,MUTED,true));
+                metaCard.addView(tagHead);
+
+                WrapLayout chips=new WrapLayout(a,w.dp(7),w.dp(7));
+                LinearLayout.LayoutParams chLp=new LinearLayout.LayoutParams(-1,-2);chLp.topMargin=w.dp(9);
+                int tagStroke=androidx.core.graphics.ColorUtils.blendARGB(LINE,ACCENT,.30f);
+                int tagBg=androidx.core.graphics.ColorUtils.blendARGB(PANEL,RAISED,.75f);
                 for(String tag:tagList){
                     TextView chip=w.text(tag,11,0xffcbd5e1,false);
-                    w.pad(chip,10,5,10,5);
-                    chip.setBackground(w.bordered(RAISED,LINE,1,14));
+                    chip.setSingleLine(true);
+                    w.pad(chip,11,5,11,5);
+                    chip.setBackground(w.bordered(tagBg,tagStroke,1,16));
                     chips.addView(chip);
                 }
                 metaCard.addView(chips,chLp);
@@ -919,12 +943,62 @@ final class GamePage {
         int appid=info.optInt("appid",-1);if(appid>0)link(content,"Store description and media","https://store.steampowered.com/app/"+appid+"/?cc="+PricingRegion.current.country);
     }
 
-    /** Lightweight wrapping chip container for tags and features. */
+    private LinearLayout ratingCard(JSONObject review){
+        String source=Market.text(review,"source"),key=source.toLowerCase(Locale.ROOT);
+        boolean steam=key.equals("steam");
+        boolean metaUser=key.contains("meta") && key.contains("user");
+        boolean meta=key.contains("meta") && !metaUser;
+        boolean openCritic=key.contains("opencritic");
+        int mark=steam?R.drawable.review_steam:key.contains("meta")?R.drawable.review_metacritic:openCritic?R.drawable.review_opencritic:0;
+
+        int tint=steam?0xff38bdf8:meta?0xffeab308:metaUser?0xfffbbf24:openCritic?0xfff97316:ACCENT;
+        int scoreColor=steam?0xff38bdf8:meta?GREEN:metaUser?0xfffbbf24:openCritic?0xfffb7185:LILAC;
+        int cardBg=androidx.core.graphics.ColorUtils.blendARGB(PANEL,tint,.10f);
+        int cardBorder=androidx.core.graphics.ColorUtils.blendARGB(LINE,tint,.38f);
+
+        LinearLayout tile=w.row();tile.setGravity(Gravity.CENTER_VERTICAL);
+        tile.setBackground(w.bordered(cardBg,cardBorder,1,14));
+        w.pad(tile,12,11,12,11);
+
+        if(mark!=0){
+            FrameLayout iconBox=new FrameLayout(a);
+            iconBox.setBackground(w.bordered(0x55000000,0,0,10));
+            ImageView logo=new ImageView(a);logo.setImageResource(mark);
+            iconBox.addView(logo,new FrameLayout.LayoutParams(w.dp(21),w.dp(21),Gravity.CENTER));
+            LinearLayout.LayoutParams ibLp=new LinearLayout.LayoutParams(w.dp(36),w.dp(36));ibLp.setMarginEnd(w.dp(10));
+            tile.addView(iconBox,ibLp);
+        }
+
+        String score=review.optInt("score")+(steam?"%":"");
+        String label=metaUser?"Meta users":meta?"Metascore":source;
+        LinearLayout caption=w.column();
+        line(caption,score,18.5f,scoreColor,true,0);
+        TextView lbl=w.text(label,11.5f,MUTED,false);lbl.setPadding(0,w.dp(1),0,0);w.ellipsis(lbl,1);caption.addView(lbl);
+        tile.addView(caption,w.flex());
+
+        String reviews=Market.text(review,"count");
+        tile.setContentDescription(source+" "+score+(steam?" positive":" out of 100")+(reviews.isEmpty()?"":", "+reviews+" reviews"));
+        return tile;
+    }
+
+    private static String formatDevPublisher(String dev,String pub){
+        if(dev.isEmpty())return pub;
+        if(pub.isEmpty())return dev;
+        String dNorm=dev.toLowerCase(Locale.ROOT).replace('k','c').replaceAll("[^a-z0-9]+"," ").trim();
+        String pNorm=pub.toLowerCase(Locale.ROOT).replace('k','c').replaceAll("[^a-z0-9]+"," ").trim();
+        if(dNorm.equals(pNorm) || dNorm.contains(pNorm) || pNorm.contains(dNorm))return dev;
+        String dFirst=dNorm.contains(" ")?dNorm.substring(0,dNorm.indexOf(' ')):dNorm;
+        String pFirst=pNorm.contains(" ")?pNorm.substring(0,pNorm.indexOf(' ')):pNorm;
+        if(dFirst.equals(pFirst) && dFirst.length()>=2)return dev;
+        return dev+" · "+pub;
+    }
+
+    /** Lightweight wrapping chip container with vertically centered rows. */
     private static final class WrapLayout extends android.view.ViewGroup {
         private final int hGap,vGap;
         WrapLayout(android.content.Context c,int hGap,int vGap){super(c);this.hGap=hGap;this.vGap=vGap;}
         @Override protected void onMeasure(int widthSpec,int heightSpec){
-            int maxW=MeasureSpec.getSize(widthSpec)-getPaddingLeft()-getPaddingRight();
+            int maxW=Math.max(0,MeasureSpec.getSize(widthSpec)-getPaddingLeft()-getPaddingRight());
             int x=0,y=getPaddingTop(),rowH=0;
             for(int i=0;i<getChildCount();i++){
                 View child=getChildAt(i);
@@ -938,17 +1012,28 @@ final class GamePage {
                     resolveSize(y+rowH+getPaddingBottom(),heightSpec));
         }
         @Override protected void onLayout(boolean changed,int l,int t,int r,int b){
-            int maxW=r-l-getPaddingLeft()-getPaddingRight();
-            int x=getPaddingLeft(),y=getPaddingTop(),rowH=0;
-            for(int i=0;i<getChildCount();i++){
-                View child=getChildAt(i);
-                if(child.getVisibility()==GONE)continue;
-                int cw=child.getMeasuredWidth(),ch=child.getMeasuredHeight();
-                if(x>getPaddingLeft() && x-getPaddingLeft()+cw>maxW){
-                    y+=rowH+vGap;x=getPaddingLeft();rowH=0;
+            int maxW=Math.max(0,r-l-getPaddingLeft()-getPaddingRight());
+            int y=getPaddingTop();
+            int i=0,n=getChildCount();
+            while(i<n){
+                int rowStart=i,x=0,rowH=0;
+                while(i<n){
+                    View child=getChildAt(i);
+                    if(child.getVisibility()==GONE){i++;continue;}
+                    int cw=child.getMeasuredWidth(),ch=child.getMeasuredHeight();
+                    if(x>0 && x+cw>maxW)break;
+                    x+=cw+hGap;rowH=Math.max(rowH,ch);i++;
                 }
-                child.layout(x,y,x+cw,y+ch);
-                x+=cw+hGap;rowH=Math.max(rowH,ch);
+                int cx=getPaddingLeft();
+                for(int j=rowStart;j<i;j++){
+                    View child=getChildAt(j);
+                    if(child.getVisibility()==GONE)continue;
+                    int cw=child.getMeasuredWidth(),ch=child.getMeasuredHeight();
+                    int cy=y+(rowH-ch)/2;
+                    child.layout(cx,cy,cx+cw,cy+ch);
+                    cx+=cw+hGap;
+                }
+                y+=rowH+vGap;
             }
         }
     }
