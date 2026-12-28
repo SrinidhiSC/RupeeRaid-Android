@@ -22,7 +22,7 @@ public final class UpdateJob extends JobService {
     private static final String CHANNEL="app-updates";
 
     static void schedule(Context context) {
-        if(!BuildConfig.ITAD_STAGING_PROXY)return;
+        if(!BuildConfig.ITAD_STAGING_PROXY || BuildConfig.BETA_BUILD)return;
         JobScheduler jobs=context.getSystemService(JobScheduler.class);
         if(jobs.getPendingJob(JOB)==null){
             jobs.schedule(new JobInfo.Builder(JOB,new ComponentName(context,UpdateJob.class))
@@ -32,7 +32,7 @@ public final class UpdateJob extends JobService {
     }
 
     static void checkOnOpen(Context context) {
-        if(BuildConfig.ITAD_STAGING_PROXY)IO.execute(()->check(context));
+        if(BuildConfig.ITAD_STAGING_PROXY && !BuildConfig.BETA_BUILD)IO.execute(()->check(context));
     }
 
     private static void check(Context context) {

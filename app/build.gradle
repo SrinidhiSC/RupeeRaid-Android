@@ -7,6 +7,7 @@ def publicId = providers.environmentVariable('ISTHEREANYDEAL_CLIENT_ID').getOrEl
     idLine == null ? '' : idLine.substring(idLine.indexOf('=') + 1).trim().replaceAll(/^['"]|['"]$/, ''))
 if (!(publicId ==~ /[A-Za-z0-9._~-]*/)) throw new GradleException('Invalid public IsThereAnyDeal client ID')
 def stagingProxy = providers.gradleProperty('rupeeRaidStagingProxy').map { it == 'true' }.getOrElse(false)
+def betaBuild = providers.gradleProperty('rupeeRaidBeta').map { it == 'true' }.getOrElse(false)
 def stagingVersion = providers.gradleProperty('rupeeRaidVersionCode').map { Integer.parseInt(it) }.getOrElse(43)
 
 android {
@@ -14,6 +15,11 @@ android {
     compileSdk 37
     defaultConfig {
         applicationId 'in.rupeeraid.mobile'
+        if (betaBuild) {
+            applicationIdSuffix '.beta'
+            versionNameSuffix '-beta'
+        }
+        manifestPlaceholders = [appLabel: betaBuild ? 'RupeeRaid Beta' : 'RupeeRaid']
         minSdk 26
         targetSdk 35
         versionCode stagingProxy ? stagingVersion : 43
@@ -21,6 +27,7 @@ android {
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         buildConfigField 'String', 'ITAD_CLIENT_ID', '"' + publicId + '"'
         buildConfigField 'boolean', 'ITAD_STAGING_PROXY', stagingProxy.toString()
+        buildConfigField 'boolean', 'BETA_BUILD', betaBuild.toString()
     }
     buildTypes {
         release {
