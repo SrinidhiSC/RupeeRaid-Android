@@ -41,6 +41,7 @@ final class MarketScreen {
     private GamePage gamePage;
     private Set<String> drm,wishlistDrm;
     private String wishlistQuery="";
+    private boolean alertUnreadOnly;
     private final Deque<JSONObject> trail=new ArrayDeque<>();
     private String restoredId="",restoredTab="";
     private JSONArray catalogResults=new JSONArray();
@@ -964,60 +965,400 @@ final class MarketScreen {
         gamePage.mount(page(),selected,Market.ALL,title(section));
     }
     private void alerts(){
-        LinearLayout page=page();addText(page,"Price alerts",26,WHITE,true,0);
+        LinearLayout page=page();
         if(alertBatch!=null){
-            addText(page,"Games in this notification",16,LILAC,true,6);
+            addText(page,"Price alerts",26,WHITE,true,0);
+            addText(page,"Games in this notification",15,LILAC,true,6);
+            LinearLayout listCard=w.column();listCard.setBackground(w.bordered(PANEL,LINE,1,14));
+            LinearLayout.LayoutParams cardLp=new LinearLayout.LayoutParams(-1,-2);cardLp.topMargin=w.dp(10);
             Set<String> shown=new HashSet<>();
             List<JSONObject> events=Market.objects(a.alertState.optJSONArray("inbox"));
             Collections.reverse(events);
             for(JSONObject event:events){
                 JSONObject game=event.optJSONObject("game");
                 if(!alertBatch.equals(event.optString("batch")) || game==null || !shown.add(game.optString("id")))continue;
-                pageAction(page,game.optString("title")+"  ·  "+money(event.optLong("amount")),false,()->a.openEvent(event.optString("id")));
+                addAlertRow(listCard,event);
             }
+            page.addView(listCard,cardLp);
             pageAction(page,"All price alerts",false,()->go("alerts"));return;
         }
+
         JSONObject rules=a.alertState.optJSONObject("rules");
-        JSONArray inbox=a.alertState.optJSONArray("inbox");int count=rules==null?0:rules.length(),unread=0;
-        for(JSONObject event:Market.objects(inbox))if(!event.optBoolean("read"))unread++;
-        addText(page,count+" active  ·  "+unread+" unread",14,MUTED,false,5);
-        JSONObject universal=a.alertState.optJSONObject("universal");
-        LinearLayout all=panel(page);addText(all,"Wishlist-wide notifier",18,WHITE,true,0);
-        addText(all,universal==null?"Off · choose one rule for every game in your Wishlist":
-                "On · "+AlertJob.label(universal.optString("mode"))+" · game-specific rules can override it",13,MUTED,false,5);
-        pageAction(all,universal==null?"Set wishlist-wide alert":"Edit wishlist-wide alert",false,()->AlertEditor.openUniversal(a));
-        if(!a.getSystemService(android.app.NotificationManager.class).areNotificationsEnabled())
-            pageAction(page,"Android notification settings",false,()->a.startActivity(new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,a.getPackageName())));
-        if(count>0)pageAction(page,"Check selected stores now",false,a::checkAlerts);
-        long checked=a.alertState.optLong("checked");
-        if(checked>0)addText(page,"Last check  ·  "+DateFormat.getDateTimeInstance().format(new Date(checked*1000)),12,MUTED,false,8);
-        if(!Market.text(a.alertState,"error").isEmpty())addText(page,Market.text(a.alertState,"error"),13,LILAC,false,6);
-        addText(page,"Notification history",18,WHITE,true,20);
-        if(unread>0)pageAction(page,"Mark all as read",false,a::readInbox);
-        if(inbox==null || inbox.length()==0)addText(page,count==0?"Tap a bell in your Wishlist to set a game-specific alert.":"New price events will appear here after a selected store meets your rule.",14,MUTED,false,8);
+        JSONArray inbox=a.alertState.optJSONArray("inbox");
+        int count=rules==null?0:rules.length(),unread=0,total=0;
+        List<JSONObject> allEvents=new ArrayList<>();
         for(int i=inbox==null?0:inbox.length();i>0;i--){
-            JSONObject e=inbox.optJSONObject(i-1);if(e==null || e.optJSONObject("game")==null)continue;
-            String title=Market.text(e.optJSONObject("game"),"title"),price=money(e.optLong("amount"));
-            String label=AlertJob.eventLabel(e),shop=Market.text(e,"shop");
-            boolean unreadEvent=!e.optBoolean("read");
-            LinearLayout row=w.row();w.pad(row,10,0,10,0);row.setMinimumHeight(w.dp(48));page.addView(row);
-            TextView name=w.text((unreadEvent?"●  ":"")+title,14,WHITE,unreadEvent);
-            name.setSingleLine();name.setEllipsize(android.text.TextUtils.TruncateAt.END);row.addView(name,w.flex());
-            TextView value=w.text(price,14,LILAC,true);w.pad(value,8,0,0,0);row.addView(value);
-            String details=label+" · "+price+" at "+shop+(e.has("previous")?"\nPreviously "+money(e.optLong("previous")):"")
-                +"\n"+DateFormat.getDateTimeInstance().format(new Date(e.optLong("when")*1000));
-            if(e.has("previousStoreLow"))details+="\nPreviously reported store low · "+money(e.optLong("previousStoreLow"));
-            final String message=details;
-            row.setContentDescription(title+", "+label+", "+price+" at "+shop+(unreadEvent?", unread":""));
-            w.action(row,w.shape(PANEL,6),()->{
-                AlertDialog.Builder dialog=new AlertDialog.Builder(a).setTitle(title).setMessage(message)
-                    .setPositiveButton("View game",(v,n)->a.openEvent(Market.text(e,"id"))).setNegativeButton("Close",null);
-                Uri url=Uri.parse(Market.text(e,"url"));
-                if("https".equals(url.getScheme()))dialog.setNeutralButton("Visit store",(v,n)->a.open(url));
-                dialog.show();
-            });
+            JSONObject e=inbox.optJSONObject(i-1);
+            if(e==null || e.optJSONObject("game")==null)continue;
+            allEvents.add(e);total++;
+            if(!e.optBoolean("read"))unread++;
         }
+
+        // Top header: title + active/unread summary on left, Check now pill on right
+        LinearLayout top=w.row();top.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout heading=w.column();
+        addText(heading,"Price alerts",26,WHITE,true,0);
+        addText(heading,count+" active  ·  "+unread+" unread",13,MUTED,false,3);
+        top.addView(heading,w.flex());
+
+        LinearLayout checkBtn=w.row();checkBtn.setGravity(Gravity.CENTER);
+        w.pad(checkBtn,12,8,14,8);checkBtn.setMinimumHeight(w.dp(36));
+        checkBtn.addView(new Icon(a,"refresh",LILAC),square(14));
+        TextView checkLabel=w.text("Check now",13,LILAC,true);checkLabel.setPadding(w.dp(6),0,0,0);
+        checkBtn.addView(checkLabel);
+        int checkFill=androidx.core.graphics.ColorUtils.blendARGB(PANEL,ACCENT,.14f);
+        w.action(checkBtn,w.bordered(checkFill,ACCENT,1,10),()->{
+            if(count>0)a.checkAlerts();
+            else a.notice("Set a wishlist-wide or game-specific alert first to check store prices.");
+        });
+        LinearLayout.LayoutParams checkLp=new LinearLayout.LayoutParams(-2,-2);checkLp.setMarginStart(w.dp(10));
+        top.addView(checkBtn,checkLp);
+        page.addView(top);
+
+        // Wishlist-wide notifier card
+        JSONObject universal=a.alertState.optJSONObject("universal");
+        boolean uniOn=universal!=null;
+        LinearLayout uniCard=w.row();uniCard.setGravity(Gravity.CENTER_VERTICAL);
+        uniCard.setBackground(w.bordered(PANEL,uniOn?androidx.core.graphics.ColorUtils.blendARGB(LINE,ACCENT,.45f):LINE,1,14));
+        w.pad(uniCard,12,11,10,11);
+        LinearLayout.LayoutParams uniLp=new LinearLayout.LayoutParams(-1,-2);uniLp.topMargin=w.dp(14);
+        page.addView(uniCard,uniLp);
+
+        FrameLayout bellBox=new FrameLayout(a);
+        bellBox.setBackground(uniOn?w.bordered(ACCENT_SURFACE,ACCENT,1,10):w.bordered(RAISED,LINE,1,10));
+        bellBox.addView(new Icon(a,uniOn?"bell-on":"bell",uniOn?LILAC:MUTED),new FrameLayout.LayoutParams(w.dp(18),w.dp(18),Gravity.CENTER));
+        uniCard.addView(bellBox,square(38));
+
+        LinearLayout uniCopy=w.column();uniCopy.setPadding(w.dp(10),0,w.dp(6),0);
+        addText(uniCopy,"Wishlist-wide notifier",14,WHITE,true,0);
+        TextView uniSub=w.text(uniOn?"On · "+AlertJob.label(universal.optString("mode")):"Off · set one rule for all wishlist games",11.5f,uniOn?LILAC:MUTED,false);
+        uniSub.setPadding(0,w.dp(2),0,0);w.ellipsis(uniSub,2);uniCopy.addView(uniSub);
+        uniCard.addView(uniCopy,w.flex());
+
+        TextView stateChip=w.text(uniOn?"ON":"OFF",9.5f,uniOn?LILAC:MUTED,true);
+        stateChip.setGravity(Gravity.CENTER);w.pad(stateChip,6,3,6,3);
+        stateChip.setBackground(uniOn?w.bordered(ACCENT_SURFACE,ACCENT,1,6):w.bordered(RAISED,LINE,1,6));
+        uniCard.addView(stateChip);
+
+        TextView editBtn=w.text("Edit",12,WHITE,true);
+        editBtn.setGravity(Gravity.CENTER);editBtn.setMinHeight(w.dp(32));w.pad(editBtn,10,5,10,5);
+        w.action(editBtn,w.bordered(RAISED,LINE,1,8),()->AlertEditor.openUniversal(a));
+        LinearLayout.LayoutParams editLp=new LinearLayout.LayoutParams(-2,-2);editLp.setMarginStart(w.dp(7));
+        uniCard.addView(editBtn,editLp);
+
+        Switch uniToggle=new Switch(a);
+        uniToggle.setContentDescription("Wishlist-wide notifier");
+        uniToggle.setThumbTintList(android.content.res.ColorStateList.valueOf(WHITE));
+        uniToggle.setTrackTintList(new android.content.res.ColorStateList(new int[][]{
+                new int[]{android.R.attr.state_checked},new int[]{}},new int[]{ACCENT,LINE}));
+        uniToggle.setChecked(uniOn);
+        uniToggle.setOnCheckedChangeListener((view,checked)->{
+            if(checked && !uniOn){
+                view.setChecked(false);
+                AlertEditor.openUniversal(a);
+            }else if(!checked && uniOn){
+                a.disableUniversalAlert();
+            }
+        });
+        LinearLayout.LayoutParams swLp=new LinearLayout.LayoutParams(-2,-2);swLp.setMarginStart(w.dp(2));
+        uniCard.addView(uniToggle,swLp);
+
+        // Android notification settings button
+        boolean osEnabled=a.getSystemService(android.app.NotificationManager.class).areNotificationsEnabled();
+        TextView osBtn=w.text("Android notification settings",14,WHITE,true);
+        osBtn.setGravity(Gravity.CENTER);osBtn.setMinHeight(w.dp(48));w.pad(osBtn,14,10,14,10);
+        w.action(osBtn,w.bordered(RAISED,osEnabled?LINE:0x88f43f5e,1,12),()->a.startActivity(
+                new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,a.getPackageName())));
+        LinearLayout.LayoutParams osLp=new LinearLayout.LayoutParams(-1,-2);osLp.topMargin=w.dp(10);
+        page.addView(osBtn,osLp);
+        if(!osEnabled){
+            TextView osWarn=w.text("System notifications are turned off for RupeeRaid.",12,0xfffb7185,false);
+            osWarn.setPadding(w.dp(2),w.dp(5),0,0);page.addView(osWarn);
+        }
+
+        long checked=a.alertState.optLong("checked");
+        if(checked>0)addText(page,"Last check  ·  "+MarketWidgets.ageFromEpoch(checked),12,MUTED,false,8);
+        if(!Market.text(a.alertState,"error").isEmpty())addText(page,Market.text(a.alertState,"error"),12,0xfffb7185,false,6);
+
+        // History toolbar: History + segmented All/Unread + Read all | Clear
+        LinearLayout bar=w.row();bar.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams barLp=new LinearLayout.LayoutParams(-1,-2);barLp.topMargin=w.dp(20);
+        page.addView(bar,barLp);
+
+        TextView histTitle=w.text("History",15,WHITE,true);
+        bar.addView(histTitle);
+
+        LinearLayout seg=w.row();seg.setBackground(w.bordered(BG,LINE,1,9));w.pad(seg,2,2,2,2);
+        LinearLayout.LayoutParams segLp=new LinearLayout.LayoutParams(-2,-2);segLp.setMarginStart(w.dp(10));
+        bar.addView(seg,segLp);
+
+        TextView allTab=w.text("All ("+total+")",11.5f,!alertUnreadOnly?WHITE:MUTED,!alertUnreadOnly);
+        w.pad(allTab,9,4,9,4);allTab.setGravity(Gravity.CENTER);
+        w.action(allTab,w.bordered(!alertUnreadOnly?RAISED:Color.TRANSPARENT,!alertUnreadOnly?LINE:Color.TRANSPARENT,!alertUnreadOnly?1:0,7),()->{
+            if(alertUnreadOnly){alertUnreadOnly=false;render(false);}
+        });
+        seg.addView(allTab);
+
+        TextView unreadTab=w.text("Unread ("+unread+")",11.5f,alertUnreadOnly?WHITE:MUTED,alertUnreadOnly);
+        w.pad(unreadTab,9,4,9,4);unreadTab.setGravity(Gravity.CENTER);
+        w.action(unreadTab,w.bordered(alertUnreadOnly?RAISED:Color.TRANSPARENT,alertUnreadOnly?LINE:Color.TRANSPARENT,alertUnreadOnly?1:0,7),()->{
+            if(!alertUnreadOnly){alertUnreadOnly=true;render(false);}
+        });
+        seg.addView(unreadTab);
+
+        bar.addView(new View(a),new LinearLayout.LayoutParams(0,0,1));
+
+        TextView readAll=w.text("Read all",11.5f,unread>0?LILAC:0x6694a3b8,true);
+        w.pad(readAll,5,6,5,6);
+        if(unread>0)w.action(readAll,w.bordered(Color.TRANSPARENT,Color.TRANSPARENT,0,6),a::readInbox);
+        bar.addView(readAll);
+
+        View sep=new View(a);sep.setBackgroundColor(LINE);
+        LinearLayout.LayoutParams sepLp=new LinearLayout.LayoutParams(w.dp(1),w.dp(12));
+        sepLp.setMarginStart(w.dp(3));sepLp.setMarginEnd(w.dp(3));
+        bar.addView(sep,sepLp);
+
+        TextView clear=w.text("Clear",11.5f,total>0?0xfff43f5e:0x6694a3b8,true);
+        w.pad(clear,5,6,4,6);
+        if(total>0)w.action(clear,w.bordered(Color.TRANSPARENT,Color.TRANSPARENT,0,6),()->
+                new AlertDialog.Builder(a).setTitle("Clear alert history?")
+                        .setMessage("All saved price alert events will be removed from this phone. Your alert rules stay active.")
+                        .setNegativeButton("Cancel",null).setPositiveButton("Clear",(d,i)->a.clearInbox()).show());
+        bar.addView(clear);
+
+        List<JSONObject> shownEvents=new ArrayList<>();
+        for(JSONObject e:allEvents)if(!alertUnreadOnly || !e.optBoolean("read"))shownEvents.add(e);
+
+        if(shownEvents.isEmpty()){
+            LinearLayout empty=w.column();empty.setGravity(Gravity.CENTER_HORIZONTAL);
+            w.pad(empty,16,56,16,40);
+            TextView emptyTitle=w.text(alertUnreadOnly?"No unread alerts":"No price alerts yet",15,WHITE,true);
+            emptyTitle.setGravity(Gravity.CENTER);empty.addView(emptyTitle);
+            String emptyHint=alertUnreadOnly?"You’re all caught up."
+                    :count==0?"Tap a bell in your Wishlist to set a game-specific alert."
+                    :"New price events will appear here after a selected store meets your rule.";
+            TextView emptySub=w.text(emptyHint,13,MUTED,false);
+            emptySub.setGravity(Gravity.CENTER);emptySub.setPadding(0,w.dp(6),0,0);
+            empty.addView(emptySub);
+            page.addView(empty);
+            return;
+        }
+
+        LinearLayout historyList=w.column();
+        LinearLayout.LayoutParams histLp=new LinearLayout.LayoutParams(-1,-2);histLp.topMargin=w.dp(8);
+        page.addView(historyList,histLp);
+        for(JSONObject e:shownEvents)addAlertRow(historyList,e);
+    }
+
+    private void addAlertRow(LinearLayout parent,JSONObject e){
+        rowDivider(parent);
+        JSONObject game=e.optJSONObject("game");
+        String title=Market.text(game,"title");
+        long amount=e.optLong("amount");
+        String price=money(amount);
+        int cut=e.optInt("cut",0);
+        String shop=Market.text(e,"shop");
+        String lowBadge=alertLowTag(e);
+        int tierColor=alertTierColor(e);
+        String whenText=MarketWidgets.ageFromEpoch(e.optLong("when"));
+        boolean unreadEvent=!e.optBoolean("read");
+
+        LinearLayout row=w.row();row.setGravity(Gravity.CENTER_VERTICAL);
+        w.pad(row,6,11,4,11);row.setMinimumHeight(w.dp(58));
+
+        LinearLayout left=w.column();
+        LinearLayout titleRow=w.row();titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        if(unreadEvent){
+            View dot=new View(a);dot.setBackground(w.bordered(ACCENT,0,0,4));
+            LinearLayout.LayoutParams dotLp=new LinearLayout.LayoutParams(w.dp(6),w.dp(6));
+            dotLp.setMarginEnd(w.dp(7));titleRow.addView(dot,dotLp);
+        }
+        TextView name=w.text(title,14,unreadEvent?WHITE:0xffcbd5e1,unreadEvent);
+        w.ellipsis(name,1);titleRow.addView(name,w.flex());
+        left.addView(titleRow);
+
+        LinearLayout meta=w.row();meta.setPadding(0,w.dp(3),0,0);
+        TextView metaShop=w.text(shop,11.5f,MUTED,false);meta.addView(metaShop);
+        TextView metaTier=w.text("  ·  "+lowBadge,11.5f,tierColor,true);meta.addView(metaTier);
+        if(!whenText.isEmpty())meta.addView(w.text("  ·  "+whenText,11.5f,MUTED,false));
+        left.addView(meta);
+        row.addView(left,w.flex());
+
+        if(cut>0){
+            TextView discount=w.text("-"+cut+"%",11,GREEN,true);
+            discount.setGravity(Gravity.CENTER);w.pad(discount,6,3,6,3);
+            discount.setBackground(w.bordered(DARK_GREEN,0,0,5));
+            LinearLayout.LayoutParams discLp=new LinearLayout.LayoutParams(-2,-2);discLp.setMarginStart(w.dp(8));
+            row.addView(discount,discLp);
+        }
+        TextView value=w.text(price,14,amount==0?GREEN:(unreadEvent?LILAC:0xffcbd5e1),true);
+        value.setPadding(w.dp(8),0,w.dp(4),0);row.addView(value);
+        row.addView(new Icon(a,"next",MUTED),square(13));
+
+        row.setContentDescription(title+", "+lowBadge+", "+price+" at "+shop+(unreadEvent?", unread":""));
+        w.action(row,w.bordered(Color.TRANSPARENT,Color.TRANSPARENT,0,10),()->showAlertDetail(e));
+        parent.addView(row);
+    }
+
+    private void showAlertDetail(JSONObject e){
+        String eventId=Market.text(e,"id");
+        if(!e.optBoolean("read"))a.markEventRead(eventId);
+
+        JSONObject game=e.optJSONObject("game");
+        String title=Market.text(game,"title");
+        String shop=Market.text(e,"shop");
+        long amount=e.optLong("amount");
+        String price=money(amount);
+        int cut=e.optInt("cut",0);
+        String lowTag=alertLowTag(e);
+        int tierColor=alertTierColor(e);
+        String whenText=MarketWidgets.ageFromEpoch(e.optLong("when"));
+        Uri url=Uri.parse(Market.text(e,"url"));
+        boolean hasUrl="https".equals(url.getScheme());
+
+        android.app.Dialog dialog=new android.app.Dialog(a);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout card=w.column();
+        card.setBackground(w.bordered(PANEL,LINE,1,20));
+        w.pad(card,18,16,18,16);
+
+        // Top badges + timestamp + close button
+        LinearLayout top=w.row();top.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout badges=w.row();badges.setGravity(Gravity.CENTER_VERTICAL);
+        TextView shopChip=w.text(shop,11,LILAC,true);
+        w.pad(shopChip,8,4,8,4);
+        shopChip.setBackground(w.bordered(androidx.core.graphics.ColorUtils.blendARGB(PANEL,ACCENT,.15f),ACCENT,1,7));
+        badges.addView(shopChip);
+
+        TextView tierChip=w.text(lowTag,11,tierColor,true);
+        w.pad(tierChip,8,4,8,4);
+        int tierFill=androidx.core.graphics.ColorUtils.blendARGB(PANEL,tierColor,.18f);
+        tierChip.setBackground(w.bordered(tierFill,0,0,7));
+        LinearLayout.LayoutParams tierLp=new LinearLayout.LayoutParams(-2,-2);tierLp.setMarginStart(w.dp(6));
+        badges.addView(tierChip,tierLp);
+
+        if(!whenText.isEmpty()){
+            TextView age=w.text(whenText,11.5f,MUTED,false);
+            age.setPadding(w.dp(8),0,0,0);badges.addView(age);
+        }
+        top.addView(badges,w.flex());
+
+        FrameLayout close=w.iconButton("close","Close",dialog::dismiss);
+        top.addView(close,square(34));
+        card.addView(top);
+
+        // Game title
+        TextView heading=w.text(title,19,WHITE,true);
+        heading.setPadding(0,w.dp(12),0,0);w.ellipsis(heading,2);
+        card.addView(heading);
+
+        // Discount badge + price
+        LinearLayout priceRow=w.row();priceRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams prLp=new LinearLayout.LayoutParams(-1,-2);prLp.topMargin=w.dp(10);
+        if(cut>0){
+            TextView disc=w.text("-"+cut+"%",12.5f,GREEN,true);
+            disc.setGravity(Gravity.CENTER);w.pad(disc,8,4,8,4);
+            disc.setBackground(w.bordered(DARK_GREEN,0,0,6));
+            LinearLayout.LayoutParams dLp=new LinearLayout.LayoutParams(-2,-2);dLp.setMarginEnd(w.dp(10));
+            priceRow.addView(disc,dLp);
+        }
+        priceRow.addView(w.text(price,23,amount==0?GREEN:LILAC,true));
+        card.addView(priceRow,prLp);
+
+        // Previous price / store low context
+        List<String> notes=new ArrayList<>();
+        if(e.has("previous"))notes.add("Was "+money(e.optLong("previous")));
+        if(e.has("previousStoreLow"))notes.add("Prev. store low "+money(e.optLong("previousStoreLow")));
+        if(notes.isEmpty() && e.optLong("when")>0)notes.add(DateFormat.getDateTimeInstance(DateFormat.MEDIUM,DateFormat.SHORT).format(new Date(e.optLong("when")*1000)));
+        if(!notes.isEmpty()){
+            TextView context=w.text(String.join("  ·  ",notes),12,MUTED,false);
+            context.setPadding(0,w.dp(6),0,0);card.addView(context);
+        }
+
+        // Action cards: Game details + Open <Store>
+        LinearLayout actions=w.row();
+        LinearLayout.LayoutParams actLp=new LinearLayout.LayoutParams(-1,-2);actLp.topMargin=w.dp(18);
+        card.addView(actions,actLp);
+
+        LinearLayout detailsCard=w.column();
+        detailsCard.setGravity(Gravity.CENTER_VERTICAL);
+        w.pad(detailsCard,13,12,13,12);detailsCard.setMinimumHeight(w.dp(62));
+        detailsCard.addView(w.text("Game details",13.5f,WHITE,true));
+        TextView detailsSub=w.text("Compare all stores",11,MUTED,false);
+        detailsSub.setPadding(0,w.dp(2),0,0);detailsCard.addView(detailsSub);
+        w.action(detailsCard,w.bordered(RAISED,LINE,1,12),()->{
+            dialog.dismiss();a.openEvent(eventId);
+        });
+        actions.addView(detailsCard,new LinearLayout.LayoutParams(0,-1,1));
+
+        if(hasUrl){
+            LinearLayout storeCard=w.column();
+            storeCard.setGravity(Gravity.CENTER_VERTICAL);
+            w.pad(storeCard,13,12,13,12);storeCard.setMinimumHeight(w.dp(62));
+            LinearLayout storeTitle=w.row();storeTitle.setGravity(Gravity.CENTER_VERTICAL);
+            TextView openLabel=w.text("Open "+shop,13,INK,true);
+            w.ellipsis(openLabel,1);storeTitle.addView(openLabel,w.flex());
+            Icon ext=new Icon(a,"external",INK);
+            LinearLayout.LayoutParams extLp=new LinearLayout.LayoutParams(w.dp(13),w.dp(13));extLp.setMarginStart(w.dp(4));
+            storeTitle.addView(ext,extLp);
+            storeCard.addView(storeTitle);
+            TextView storeSub=w.text("Go directly to offer",11,0xcc04130d,false);
+            storeSub.setPadding(0,w.dp(2),0,0);storeCard.addView(storeSub);
+            GradientDrawable storeBg=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,new int[]{ACCENT,SECONDARY});
+            storeBg.setCornerRadius(w.dp(12));
+            w.action(storeCard,storeBg,()->{
+                dialog.dismiss();a.open(url);
+            });
+            LinearLayout.LayoutParams scLp=new LinearLayout.LayoutParams(0,-1,1);scLp.setMarginStart(w.dp(10));
+            actions.addView(storeCard,scLp);
+        }
+
+        // Remove this alert
+        TextView remove=w.text("Remove this alert",13,0xffcbd5e1,true);
+        remove.setGravity(Gravity.CENTER);w.pad(remove,16,10,16,6);
+        w.action(remove,w.bordered(Color.TRANSPARENT,Color.TRANSPARENT,0,10),()->{
+            dialog.dismiss();a.removeAlertEvent(eventId);
+        });
+        LinearLayout.LayoutParams remLp=new LinearLayout.LayoutParams(-2,-2);
+        remLp.gravity=Gravity.CENTER_HORIZONTAL;remLp.topMargin=w.dp(10);
+        card.addView(remove,remLp);
+
+        dialog.setContentView(card);
+        android.view.Window window=dialog.getWindow();
+        if(window!=null){
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            int screenW=a.getResources().getDisplayMetrics().widthPixels;
+            int maxW=Math.min(screenW-w.dp(28),w.dp(460));
+            window.setLayout(maxW,ViewGroup.LayoutParams.WRAP_CONTENT);
+            android.view.WindowManager.LayoutParams lp=window.getAttributes();
+            lp.dimAmount=0.74f;
+            window.setAttributes(lp);
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+        dialog.show();
+    }
+
+    private static String alertLowTag(JSONObject e){
+        if(e.optBoolean("nearLow"))return "Near HL";
+        String mode=e.optString("mode");
+        if(PriceAlerts.LOW.equals(mode))return "HL";
+        if(PriceAlerts.YEAR_LOW.equals(mode))return "1Y low";
+        if(PriceAlerts.QUARTER_LOW.equals(mode))return "3M low";
+        if(PriceAlerts.STORE_LOW.equals(mode))return "Store low";
+        if(PriceAlerts.TARGET.equals(mode))return "Target";
+        return "Price drop";
+    }
+
+    private static int alertTierColor(JSONObject e){
+        if(e.optBoolean("nearLow"))return 0xfff43f5e;
+        String mode=e.optString("mode");
+        if(PriceAlerts.LOW.equals(mode))return 0xfff43f5e;
+        if(PriceAlerts.YEAR_LOW.equals(mode))return GREEN;
+        if(PriceAlerts.QUARTER_LOW.equals(mode))return 0xff06b6d4;
+        if(PriceAlerts.STORE_LOW.equals(mode))return LILAC;
+        return GREEN;
     }
     private void settings(){
         LinearLayout page=page();

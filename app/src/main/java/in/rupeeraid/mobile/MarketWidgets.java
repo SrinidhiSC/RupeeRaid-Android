@@ -84,6 +84,10 @@ final class MarketWidgets {
         GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(curve));
         if(color==PANEL || color==RAISED)d.setStroke(dp(1),LINE);return d;
     }
+    GradientDrawable bordered(int color,int stroke,float strokeDp,int curve) {
+        GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(curve));
+        if(strokeDp>0)d.setStroke(Math.max(1,dp(strokeDp)),stroke);return d;
+    }
     void action(View view,Drawable background,Runnable click) {
         view.setBackground(new RippleDrawable(ColorStateList.valueOf((ACCENT&0x00ffffff)|0x33000000),background,new ColorDrawable(0xffffffff)));
         view.setOnClickListener(v->{
@@ -324,6 +328,8 @@ final class MarketWidgets {
                 case "Switch": d="M6 4h12q3 0 3 3v10q0 3-3 3H6q-3 0-3-3V7q0-3 3-3z M8 4v16 M16 4v16 M5.6 9h.1 M18.3 15h.1";break;
                 case "Other": d="M4 5h6v6H4z M14 5h6v6h-6z M4 15h6v5H4z M14 15h6v5h-6z";break;
                 case "refresh": d="M20 9a8 8 0 1 0 .3 6 M20 3v6h-6";break;
+                case "check": d="M5 12.5l4.5 4.5L19 7";break;
+                case "external": d="M7 17L17 7 M8 7h9v9";break;
                 default: d="M4 12h16";
             }
             path=PathParser.createPathFromPathData(d);

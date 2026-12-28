@@ -77,6 +77,20 @@ public class PriceAlertsTest {
         assertEquals(1,new PriceAlerts(memory).unread());
         assertEquals(1,new JSONObject(memory.read("priceAlerts")).getJSONArray("inbox").length());
     }
+    @Test public void inboxManagementPersistsAcrossRestart() throws Exception {
+        PriceAlerts alerts=new PriceAlerts(memory);
+        alerts.inbox.put(new JSONObject().put("id","one").put("when",now).put("read",false));
+        alerts.inbox.put(new JSONObject().put("id","two").put("when",now).put("read",false));
+        alerts.save();
+        assertTrue(alerts.markEventRead("one"));
+        assertFalse(alerts.markEventRead("one"));
+        assertEquals(1,new PriceAlerts(memory).unread());
+        assertTrue(alerts.removeEvent("one"));
+        assertFalse(alerts.removeEvent("missing"));
+        assertEquals(1,new PriceAlerts(memory).inbox.length());
+        alerts.clearInbox();
+        assertEquals(0,new PriceAlerts(memory).inbox.length());
+    }
     @Test public void bellsOnlyRepresentExplicitGameRules() throws Exception {
         PriceAlerts alerts=new PriceAlerts(memory);
         JSONObject game=MobileApiTest.game();String id=game.getString("id");

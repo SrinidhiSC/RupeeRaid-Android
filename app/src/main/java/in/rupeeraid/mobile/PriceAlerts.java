@@ -107,6 +107,30 @@ final class PriceAlerts {
         document.put("universalExclusions",next);
     }
     void markRead(){for(JSONObject event:Market.objects(inbox))try{event.put("read",true);}catch(Exception ignored){}save();}
+    boolean markEventRead(String id){
+        boolean changed=false;
+        for(JSONObject event:Market.objects(inbox)){
+            if(id.equals(event.optString("id")) && !event.optBoolean("read")){
+                try{event.put("read",true);changed=true;}catch(Exception ignored){}
+            }
+        }
+        if(changed)save();
+        return changed;
+    }
+    boolean removeEvent(String id){
+        boolean removed=false;
+        for(int i=inbox.length()-1;i>=0;i--){
+            JSONObject event=inbox.optJSONObject(i);
+            if(event!=null && id.equals(event.optString("id"))){inbox.remove(i);removed=true;}
+        }
+        if(removed)save();
+        return removed;
+    }
+    void clearInbox(){
+        if(inbox.length()==0)return;
+        while(inbox.length()>0)inbox.remove(inbox.length()-1);
+        save();
+    }
     int unread(){int n=0;for(JSONObject e:Market.objects(inbox))if(!e.optBoolean("read"))n++;return n;}
 
     JSONArray observe(JSONObject prices,long now) throws Exception {

@@ -660,6 +660,30 @@ public final class MainActivity extends Activity {
         run(()->{PriceAlerts alerts=new PriceAlerts(vault);alerts.markRead();return alerts.document;},
             result->{alertState=result;getSystemService(android.app.NotificationManager.class).cancelAll();screen.render(false);});
     }
+    void clearInbox(){
+        run(()->{PriceAlerts alerts=new PriceAlerts(vault);alerts.clearInbox();return alerts.document;},
+            result->{alertState=result;getSystemService(android.app.NotificationManager.class).cancelAll();note="Alert history cleared.";screen.render(false);});
+    }
+    void removeAlertEvent(String id){
+        run(()->{PriceAlerts alerts=new PriceAlerts(vault);alerts.removeEvent(id);return alerts.document;},
+            result->{alertState=result;getSystemService(android.app.NotificationManager.class).cancel(id,1);note="Alert removed.";screen.render(false);});
+    }
+    void markEventRead(String id){
+        io.execute(()->{
+            try{
+                PriceAlerts alerts=new PriceAlerts(vault);
+                if(!alerts.markEventRead(id))return;
+                JSONObject updated=alerts.document;
+                runOnUiThread(()->{
+                    if(!isDestroyed() && signedIn){
+                        alertState=updated;
+                        getSystemService(android.app.NotificationManager.class).cancel(id,1);
+                        screen.render(false);
+                    }
+                });
+            }catch(Exception ignored){}
+        });
+    }
     void openEvent(String id){
         run(()->{
             PriceAlerts alerts=new PriceAlerts(vault);
