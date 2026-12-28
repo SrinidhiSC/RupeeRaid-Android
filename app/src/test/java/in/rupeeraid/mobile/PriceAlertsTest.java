@@ -91,6 +91,37 @@ public class PriceAlertsTest {
         alerts.clearInbox();
         assertEquals(0,new PriceAlerts(memory).inbox.length());
     }
+    @Test public void actualLowPeriodIsRecordedRegardlessOfTriggerRule() throws Exception {
+        JSONObject hlGame=MobileApiTest.game();
+        JSONObject y1Game=new JSONObject(hlGame.toString()).put("id",UUID.randomUUID().toString());
+        JSONObject m3Game=new JSONObject(hlGame.toString()).put("id",UUID.randomUUID().toString());
+        PriceAlerts alerts=new PriceAlerts(memory);
+        alerts.configureUniversal(new JSONArray().put(hlGame).put(y1Game).put(m3Game),PriceAlerts.QUARTER_LOW,new JSONArray("[61]"));
+        JSONObject hlOffer=quote(61,50000,now,"H").put("storeLow",50000);
+        JSONObject y1Offer=quote(61,60000,now,"").put("yearLow",60000).put("quarterLow",60000);
+        JSONObject m3Offer=quote(61,70000,now,"").put("quarterLow",70000);
+        JSONObject prices=new JSONObject()
+                .put(hlGame.getString("id"),new JSONArray().put(hlOffer))
+                .put(y1Game.getString("id"),new JSONArray().put(y1Offer))
+                .put(m3Game.getString("id"),new JSONArray().put(m3Offer));
+        JSONArray events=alerts.observe(prices,now);
+        assertEquals(3,events.length());
+        Map<String,JSONObject> byId=new HashMap<>();
+        for(JSONObject e:Market.objects(events))byId.put(e.getJSONObject("game").getString("id"),e);
+        JSONObject hlEvent=byId.get(hlGame.getString("id"));
+        JSONObject y1Event=byId.get(y1Game.getString("id"));
+        JSONObject m3Event=byId.get(m3Game.getString("id"));
+        assertEquals("HL",AlertJob.eventTag(hlEvent));
+        assertEquals("Historical low",AlertJob.eventLabel(hlEvent));
+        assertEquals(0xfff43f5e,AlertJob.eventColor(hlEvent));
+        assertTrue(hlEvent.getBoolean("storeLow"));
+        assertEquals("1Y low",AlertJob.eventTag(y1Event));
+        assertEquals("One-year low",AlertJob.eventLabel(y1Event));
+        assertEquals(0xff34d399,AlertJob.eventColor(y1Event));
+        assertEquals("3M low",AlertJob.eventTag(m3Event));
+        assertEquals("Three-month low",AlertJob.eventLabel(m3Event));
+        assertEquals(0xff06b6d4,AlertJob.eventColor(m3Event));
+    }
     @Test public void bellsOnlyRepresentExplicitGameRules() throws Exception {
         PriceAlerts alerts=new PriceAlerts(memory);
         JSONObject game=MobileApiTest.game();String id=game.getString("id");

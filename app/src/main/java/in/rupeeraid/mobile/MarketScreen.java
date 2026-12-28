@@ -1161,6 +1161,8 @@ final class MarketScreen {
         String shop=Market.text(e,"shop");
         String lowBadge=alertLowTag(e);
         int tierColor=alertTierColor(e);
+        boolean isLow=AlertJob.eventPeriod(e)!=Market.LowPeriod.NONE;
+        boolean storeLow=e.optBoolean("storeLow") && !"Store low".equals(lowBadge);
         String whenText=MarketWidgets.ageFromEpoch(e.optLong("when"));
         boolean unreadEvent=!e.optBoolean("read");
 
@@ -1170,7 +1172,7 @@ final class MarketScreen {
         LinearLayout left=w.column();
         LinearLayout titleRow=w.row();titleRow.setGravity(Gravity.CENTER_VERTICAL);
         if(unreadEvent){
-            View dot=new View(a);dot.setBackground(w.bordered(ACCENT,0,0,4));
+            View dot=new View(a);dot.setBackground(w.bordered(isLow?tierColor:ACCENT,0,0,4));
             LinearLayout.LayoutParams dotLp=new LinearLayout.LayoutParams(w.dp(6),w.dp(6));
             dotLp.setMarginEnd(w.dp(7));titleRow.addView(dot,dotLp);
         }
@@ -1178,9 +1180,13 @@ final class MarketScreen {
         w.ellipsis(name,1);titleRow.addView(name,w.flex());
         left.addView(titleRow);
 
-        LinearLayout meta=w.row();meta.setPadding(0,w.dp(3),0,0);
-        TextView metaShop=w.text(shop,11.5f,MUTED,false);meta.addView(metaShop);
+        LinearLayout meta=w.row();meta.setGravity(Gravity.CENTER_VERTICAL);meta.setPadding(0,w.dp(3),0,0);
+        TextView metaShop=w.text(shop,11.5f,MUTED,false);w.ellipsis(metaShop,1);meta.addView(metaShop);
         TextView metaTier=w.text("  ·  "+lowBadge,11.5f,tierColor,true);meta.addView(metaTier);
+        if(storeLow){
+            TextView sTag=w.text("  ·  S",11.5f,GREEN,true);
+            meta.addView(sTag);
+        }
         if(!whenText.isEmpty())meta.addView(w.text("  ·  "+whenText,11.5f,MUTED,false));
         left.addView(meta);
         row.addView(left,w.flex());
@@ -1192,11 +1198,12 @@ final class MarketScreen {
             LinearLayout.LayoutParams discLp=new LinearLayout.LayoutParams(-2,-2);discLp.setMarginStart(w.dp(8));
             row.addView(discount,discLp);
         }
-        TextView value=w.text(price,14,amount==0?GREEN:(unreadEvent?LILAC:0xffcbd5e1),true);
+        int priceColor=amount==0?GREEN:(isLow?tierColor:(unreadEvent?LILAC:0xffcbd5e1));
+        TextView value=w.text(price,14,priceColor,true);
         value.setPadding(w.dp(8),0,w.dp(4),0);row.addView(value);
         row.addView(new Icon(a,"next",MUTED),square(13));
 
-        row.setContentDescription(title+", "+lowBadge+", "+price+" at "+shop+(unreadEvent?", unread":""));
+        row.setContentDescription(title+", "+lowBadge+(storeLow?", store low":"")+", "+price+" at "+shop+(unreadEvent?", unread":""));
         w.action(row,w.bordered(Color.TRANSPARENT,Color.TRANSPARENT,0,10),()->showAlertDetail(e));
         parent.addView(row);
     }
@@ -1213,6 +1220,8 @@ final class MarketScreen {
         int cut=e.optInt("cut",0);
         String lowTag=alertLowTag(e);
         int tierColor=alertTierColor(e);
+        boolean isLow=AlertJob.eventPeriod(e)!=Market.LowPeriod.NONE;
+        boolean storeLow=e.optBoolean("storeLow") && !"Store low".equals(lowTag);
         String whenText=MarketWidgets.ageFromEpoch(e.optLong("when"));
         Uri url=Uri.parse(Market.text(e,"url"));
         boolean hasUrl="https".equals(url.getScheme());
@@ -1239,6 +1248,14 @@ final class MarketScreen {
         LinearLayout.LayoutParams tierLp=new LinearLayout.LayoutParams(-2,-2);tierLp.setMarginStart(w.dp(6));
         badges.addView(tierChip,tierLp);
 
+        if(storeLow){
+            TextView sChip=w.text("Store low",11,GREEN,true);
+            w.pad(sChip,7,4,7,4);
+            sChip.setBackground(w.bordered(DARK_GREEN,0,0,7));
+            LinearLayout.LayoutParams sLp=new LinearLayout.LayoutParams(-2,-2);sLp.setMarginStart(w.dp(6));
+            badges.addView(sChip,sLp);
+        }
+
         if(!whenText.isEmpty()){
             TextView age=w.text(whenText,11.5f,MUTED,false);
             age.setPadding(w.dp(8),0,0,0);badges.addView(age);
@@ -1264,7 +1281,7 @@ final class MarketScreen {
             LinearLayout.LayoutParams dLp=new LinearLayout.LayoutParams(-2,-2);dLp.setMarginEnd(w.dp(10));
             priceRow.addView(disc,dLp);
         }
-        priceRow.addView(w.text(price,23,amount==0?GREEN:LILAC,true));
+        priceRow.addView(w.text(price,23,amount==0?GREEN:(isLow?tierColor:LILAC),true));
         card.addView(priceRow,prLp);
 
         // Previous price / store low context
@@ -1341,24 +1358,12 @@ final class MarketScreen {
     }
 
     private static String alertLowTag(JSONObject e){
-        if(e.optBoolean("nearLow"))return "Near HL";
-        String mode=e.optString("mode");
-        if(PriceAlerts.LOW.equals(mode))return "HL";
-        if(PriceAlerts.YEAR_LOW.equals(mode))return "1Y low";
-        if(PriceAlerts.QUARTER_LOW.equals(mode))return "3M low";
-        if(PriceAlerts.STORE_LOW.equals(mode))return "Store low";
-        if(PriceAlerts.TARGET.equals(mode))return "Target";
-        return "Price drop";
+        return AlertJob.eventTag(e);
     }
 
     private static int alertTierColor(JSONObject e){
-        if(e.optBoolean("nearLow"))return 0xfff43f5e;
-        String mode=e.optString("mode");
-        if(PriceAlerts.LOW.equals(mode))return 0xfff43f5e;
-        if(PriceAlerts.YEAR_LOW.equals(mode))return GREEN;
-        if(PriceAlerts.QUARTER_LOW.equals(mode))return 0xff06b6d4;
-        if(PriceAlerts.STORE_LOW.equals(mode))return LILAC;
-        return GREEN;
+        if(AlertJob.eventPeriod(e)==Market.LowPeriod.NONE && PriceAlerts.STORE_LOW.equals(e.optString("mode")))return LILAC;
+        return AlertJob.eventColor(e);
     }
     private void settings(){
         LinearLayout page=page();

@@ -164,7 +164,9 @@ final class PriceAlerts {
                     String key=reported+"@"+amount;
                     if(qualifies && !delivered.equals(key)){
                         JSONObject event=new JSONObject().put("id",UUID.randomUUID().toString()).put("game",rule.getJSONObject("game"))
-                            .put("shop",Market.shopName(row.getKey())).put("mode",mode).put("when",now).put("seenAt",reported)
+                            .put("shop",Market.shopName(row.getKey())).put("mode",mode)
+                            .put("period",period.name()).put("storeLow",Market.storeLow(offer))
+                            .put("when",now).put("seenAt",reported)
                             .put("amount",amount).put("previous",was).put("nearLow",period==Market.LowPeriod.NEAR_ALL).put("cut",offer.optInt("cut")).put("url",Market.text(offer,"url")).put("read",false);
                         if(prev==null)event.remove("previous");
                         if(prev!=null && prev.optLong("storeLow",-1)>=0)event.put("previousStoreLow",prev.getLong("storeLow"));

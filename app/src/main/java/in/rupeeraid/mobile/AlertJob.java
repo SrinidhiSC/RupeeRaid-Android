@@ -33,8 +33,58 @@ public final class AlertJob extends JobService {
         if(PriceAlerts.STORE_LOW.equals(mode))return "Store historical low";
         return PriceAlerts.TARGET.equals(mode)?"Target price reached":"Price drop";
     }
+    static Market.LowPeriod eventPeriod(JSONObject event){
+        String raw=event.optString("period");
+        if(!raw.isEmpty()){
+            try{return Market.LowPeriod.valueOf(raw);}catch(IllegalArgumentException ignored){}
+        }
+        if(event.optBoolean("nearLow"))return Market.LowPeriod.NEAR_ALL;
+        String mode=event.optString("mode");
+        if(PriceAlerts.LOW.equals(mode))return Market.LowPeriod.ALL_TIME;
+        if(PriceAlerts.YEAR_LOW.equals(mode))return Market.LowPeriod.YEAR;
+        if(PriceAlerts.QUARTER_LOW.equals(mode))return Market.LowPeriod.QUARTER;
+        return Market.LowPeriod.NONE;
+    }
+    static String eventTag(JSONObject event){
+        Market.LowPeriod period=eventPeriod(event);
+        if(period==Market.LowPeriod.ALL_TIME)return "HL";
+        if(period==Market.LowPeriod.NEAR_ALL)return "Near HL";
+        if(period==Market.LowPeriod.YEAR)return "1Y low";
+        if(period==Market.LowPeriod.QUARTER)return "3M low";
+        String mode=event.optString("mode");
+        if(PriceAlerts.STORE_LOW.equals(mode) || event.optBoolean("storeLow"))return "Store low";
+        if(PriceAlerts.TARGET.equals(mode))return "Target";
+        return "Price drop";
+    }
+    static int eventColor(JSONObject event){
+        Market.LowPeriod period=eventPeriod(event);
+        if(period==Market.LowPeriod.ALL_TIME || period==Market.LowPeriod.NEAR_ALL)return 0xfff43f5e;
+        if(period==Market.LowPeriod.YEAR)return 0xff34d399;
+        if(period==Market.LowPeriod.QUARTER)return 0xff06b6d4;
+        return 0xff34d399;
+    }
+    private static int tierRank(JSONObject event){
+        Market.LowPeriod period=eventPeriod(event);
+        if(period==Market.LowPeriod.ALL_TIME)return 4;
+        if(period==Market.LowPeriod.NEAR_ALL)return 3;
+        if(period==Market.LowPeriod.YEAR)return 2;
+        if(period==Market.LowPeriod.QUARTER)return 1;
+        return 0;
+    }
     static String eventLabel(JSONObject event){
-        return event.optBoolean("nearLow")?"Near all-time low":label(event.optString("mode"));
+        Market.LowPeriod period=eventPeriod(event);
+        if(period==Market.LowPeriod.ALL_TIME)return "Historical low";
+        if(period==Market.LowPeriod.NEAR_ALL)return "Near all-time low";
+        if(period==Market.LowPeriod.YEAR)return "One-year low";
+        if(period==Market.LowPeriod.QUARTER)return "Three-month low";
+        if(event.optBoolean("storeLow"))return "Store historical low";
+        return label(event.optString("mode"));
+    }
+    private static CharSequence coloredPrefix(String tag,String rest,int color){
+        android.text.SpannableString text=new android.text.SpannableString(tag+rest);
+        text.setSpan(new android.text.style.ForegroundColorSpan(color),0,tag.length(),android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),0,tag.length(),android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return text;
     }
     static void deliver(Context c,PriceAlerts alerts) throws Exception{
         NotificationManager manager=c.getSystemService(NotificationManager.class);
@@ -45,14 +95,21 @@ public final class AlertJob extends JobService {
         java.util.Map<String,String> games=new java.util.LinkedHashMap<>();
         Notification.InboxStyle lines=new Notification.InboxStyle();
         boolean hasNew=false;
+        int bestRank=-1,accentColor=0xff10b981;
         for(int i=alerts.inbox.length()-1;i>=0;i--){
             JSONObject event=alerts.inbox.getJSONObject(i);
             if(event.optBoolean("read"))continue;
             hasNew |= !event.optBoolean("delivered");
+            int rank=tierRank(event);
+            if(rank>bestRank){bestRank=rank;accentColor=eventColor(event);}
             JSONObject game=event.getJSONObject("game");
             String title=Market.text(game,"title");
             boolean firstForGame=games.putIfAbsent(game.getString("id"),title)==null;
-            if(firstForGame && games.size()<=6)lines.addLine(eventLabel(event)+" · "+title+" · "+MarketWidgets.money(event.getLong("amount")));
+            if(firstForGame && games.size()<=6){
+                String tag=eventTag(event);
+                String storeSuffix=event.optBoolean("storeLow") && !"Store low".equals(tag)?" · S":"";
+                lines.addLine(coloredPrefix(tag,storeSuffix+" · "+title+" · "+MarketWidgets.money(event.getLong("amount")),eventColor(event)));
+            }
             fresh.add(event);
         }
         if(!hasNew)return;
@@ -61,11 +118,13 @@ public final class AlertJob extends JobService {
         String summary=String.join(", ",titles.subList(0,Math.min(2,titles.size())));
         if(titles.size()>2)summary+=" and "+(titles.size()-2)+" more";
         Intent view=new Intent(c,MainActivity.class).setAction("in.rupeeraid.mobile.PRICE_ALERT");
-        String heading=titles.size()==1?titles.get(0)+" price alert":titles.get(0)+" and "+(titles.size()-1)
+        CharSequence heading=titles.size()==1?titles.get(0)+" price alert":titles.get(0)+" and "+(titles.size()-1)
                 +(titles.size()==2?" other game are on sale":" other games are on sale");
         if(fresh.size()==1){
-            heading=eventLabel(first)+" · "+titles.get(0);
-            summary=MarketWidgets.money(first.getLong("amount"))+" at "+Market.text(first,"shop");
+            String tag=eventTag(first);
+            heading=coloredPrefix(tag," · "+titles.get(0),eventColor(first));
+            summary=MarketWidgets.money(first.getLong("amount"))+" at "+Market.text(first,"shop")
+                    +(first.optBoolean("storeLow") && !"Store low".equals(tag)?" · Store low":"");
             view.putExtra("alertId",first.getString("id"));
         }
         String batch=java.util.UUID.randomUUID().toString();
@@ -76,8 +135,15 @@ public final class AlertJob extends JobService {
         canvas.drawColor(android.graphics.Color.BLACK);
         android.graphics.drawable.Drawable mark=c.getDrawable(R.drawable.logo_amoled_pitch);
         mark.setBounds(8,8,120,120);mark.draw(canvas);
+        if(bestRank>0){
+            android.graphics.Paint dot=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            dot.setColor(android.graphics.Color.BLACK);
+            canvas.drawCircle(104,104,18,dot);
+            dot.setColor(accentColor);
+            canvas.drawCircle(104,104,13,dot);
+        }
         Notification note=new Notification.Builder(c,CHANNEL).setSmallIcon(R.drawable.logo_amoled_pitch).setLargeIcon(badge)
-            .setColor(android.graphics.Color.BLACK).setContentTitle(heading).setContentText(summary)
+            .setColor(accentColor).setContentTitle(heading).setContentText(summary)
             .setStyle(lines.setBigContentTitle(heading).setSummaryText(summary)).setTimeoutAfter(30L*24*60*60*1000)
             .setAutoCancel(true).setContentIntent(pending).build();
         manager.notify(JOB,note);
