@@ -453,13 +453,47 @@ public final class MainActivity extends Activity {
         }, ignored -> recreate());
     }
 
-    void clearArtwork() {
+    void clearArtwork() { clearArtwork(null); }
+
+    void clearArtwork(Runnable onCleared) {
         com.bumptech.glide.Glide glide = com.bumptech.glide.Glide.get(this);
         glide.clearMemory();
         io.execute(() -> {
             glide.clearDiskCache();
-            runOnUiThread(() -> { if (!isDestroyed()) notice("Image cache cleared."); });
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                notice("Image cache cleared.");
+                if (onCleared != null) onCleared.run();
+            });
         });
+    }
+
+    void readImageCacheSize(java.util.function.Consumer<Long> callback) {
+        readIo.execute(() -> {
+            long bytes = directorySize(com.bumptech.glide.Glide.getPhotoCacheDir(this));
+            runOnUiThread(() -> { if (!isDestroyed()) callback.accept(bytes); });
+        });
+    }
+
+    private static long directorySize(java.io.File dir) {
+        if (dir == null || !dir.exists()) return 0;
+        java.io.File[] children = dir.listFiles();
+        if (children == null) return dir.isFile() ? dir.length() : 0;
+        long total = 0;
+        for (java.io.File child : children) {
+            total += child.isDirectory() ? directorySize(child) : child.length();
+        }
+        return total;
+    }
+
+    static String formatBytes(long bytes) {
+        if (bytes <= 0) return "0 B";
+        if (bytes < 1024) return bytes + " B";
+        double kb = bytes / 1024.0;
+        if (kb < 1024) return String.format(java.util.Locale.ROOT, "%.0f KB", kb);
+        double mb = kb / 1024.0;
+        if (mb < 1024) return String.format(java.util.Locale.ROOT, "%.1f MB", mb);
+        return String.format(java.util.Locale.ROOT, "%.2f GB", mb / 1024.0);
     }
 
     void editKey(){

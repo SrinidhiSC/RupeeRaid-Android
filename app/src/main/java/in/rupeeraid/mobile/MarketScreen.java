@@ -1437,7 +1437,24 @@ final class MarketScreen {
         LinearLayout sync=settingsGroup(page,"Storage & sync");
         settingRow(sync,"Check for updates","v"+BuildConfig.VERSION_NAME,a::checkForUpdates);
         settingSwitch(sync,"Cache game images","Keep artwork on this device","cacheImages",true);
-        detailRow(sync,"Clear image cache","","Remove downloaded game artwork.",WHITE,a::clearArtwork);
+        final long[] cacheBytes={-1};
+        final TextView[] sizeRef=new TextView[1];
+        final LinearLayout[] rowRef=new LinearLayout[1];
+        detailRow(sync,"Clear image cache","…","Remove downloaded game artwork.",WHITE,()->showClearCacheDialog(cacheBytes[0],()->{
+            cacheBytes[0]=0;
+            if(sizeRef[0]!=null)sizeRef[0].setText("0 B");
+            if(rowRef[0]!=null)rowRef[0].setContentDescription("Clear image cache, 0 B. Remove downloaded game artwork.");
+        }));
+        LinearLayout clearRow=(LinearLayout)sync.getChildAt(sync.getChildCount()-1);
+        TextView cacheSizeView=(TextView)clearRow.getChildAt(1);
+        rowRef[0]=clearRow;
+        sizeRef[0]=cacheSizeView;
+        a.readImageCacheSize(bytes->{
+            cacheBytes[0]=bytes;
+            String formatted=MainActivity.formatBytes(bytes);
+            cacheSizeView.setText(formatted);
+            clearRow.setContentDescription("Clear image cache, "+formatted+". Remove downloaded game artwork.");
+        });
         long saved=a.data.optLong("saved");
         String lastSync=saved==0?"Waiting for first sync":"Last sync · "+DateFormat.getDateTimeInstance(DateFormat.MEDIUM,DateFormat.SHORT).format(new Date(saved*1000));
         refreshAction=detailRow(sync,"Refresh now","",lastSync,WHITE,a::manualRefresh);
@@ -1456,6 +1473,65 @@ final class MarketScreen {
         detailRow(danger,"Sign out","","",warning,()->new AlertDialog.Builder(a).setTitle("Sign out on this phone?")
                 .setMessage("Your local alerts, notification history, cached lists and personal key will be cleared from this phone.")
                 .setNegativeButton("Cancel",null).setPositiveButton("Sign out",(d,i)->a.signOut()).show());
+    }
+    private void showClearCacheDialog(long bytes,Runnable onCleared){
+        android.app.Dialog dialog=new android.app.Dialog(a);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout card=w.column();
+        card.setBackground(w.bordered(PANEL,LINE,1,20));
+        w.pad(card,18,16,18,16);
+
+        LinearLayout head=w.row();head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView heading=w.text("Clear image cache?",18,WHITE,true);
+        head.addView(heading,w.flex());
+        FrameLayout close=w.iconButton("close","Close",dialog::dismiss);
+        head.addView(close,square(34));
+        card.addView(head);
+
+        String message;
+        if(bytes>0){
+            message="This will remove "+MainActivity.formatBytes(bytes)+" of downloaded game artwork from this device. Images will reload automatically as you browse.";
+        }else if(bytes==0){
+            message="No downloaded artwork is currently stored on disk. Clearing will also remove images held in memory.";
+        }else{
+            message="This will remove all downloaded game artwork from this device. Images will reload automatically as you browse.";
+        }
+        TextView body=w.text(message,13.5f,0xffcbd5e1,false);
+        body.setLineSpacing(w.dp(2),1.05f);
+        body.setPadding(0,w.dp(10),0,w.dp(16));
+        card.addView(body);
+
+        LinearLayout actions=w.row();actions.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
+        TextView cancel=w.text("Cancel",14,MUTED,true);
+        cancel.setGravity(Gravity.CENTER);cancel.setMinHeight(w.dp(40));w.pad(cancel,14,8,14,8);
+        w.action(cancel,w.bordered(Color.TRANSPARENT,Color.TRANSPARENT,0,10),dialog::dismiss);
+        actions.addView(cancel);
+
+        TextView confirm=w.text("Clear cache",14,WHITE,true);
+        confirm.setGravity(Gravity.CENTER);confirm.setMinHeight(w.dp(40));w.pad(confirm,18,9,18,9);
+        android.graphics.drawable.GradientDrawable confirmBg=w.bordered(0xffbe123c,0xfff43f5e,1,12);
+        LinearLayout.LayoutParams cLp=new LinearLayout.LayoutParams(-2,-2);cLp.setMarginStart(w.dp(8));
+        w.action(confirm,confirmBg,()->{
+            dialog.dismiss();
+            a.clearArtwork(onCleared);
+        });
+        actions.addView(confirm,cLp);
+        card.addView(actions);
+
+        dialog.setContentView(card);
+        android.view.Window window=dialog.getWindow();
+        if(window!=null){
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            int screenW=a.getResources().getDisplayMetrics().widthPixels;
+            int maxW=Math.min(screenW-w.dp(32),w.dp(420));
+            window.setLayout(maxW,ViewGroup.LayoutParams.WRAP_CONTENT);
+            android.view.WindowManager.LayoutParams lp=window.getAttributes();
+            lp.dimAmount=0.72f;
+            window.setAttributes(lp);
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+        dialog.show();
     }
     private TextView settingRow(LinearLayout group,String label,String value,Runnable click){
         return detailRow(group,label,value,"",WHITE,click);
