@@ -33,7 +33,7 @@ final class GamePage {
     private View heroLoading;
     private ImageView cover;
     private int requestGeneration;
-    private boolean redrawQueued;
+    private boolean redrawQueued,aboutExpanded;
     private int historyShop=-1,scrollY,tabX;
     private LinearLayout content,tabRow;
     private ScrollView scroll;
@@ -147,13 +147,20 @@ final class GamePage {
         }else a.changeList(game,list,add);
     }
     private void action(LinearLayout parent,String icon,String label,boolean active,Runnable click){
-        LinearLayout button=w.column();button.setGravity(Gravity.CENTER);
-        button.addView(new Icon(a,icon,active?LILAC:ACCENT),new LinearLayout.LayoutParams(w.dp(19),w.dp(19)));
-        TextView caption=w.text(label,11,active?LILAC:WHITE,true);caption.setGravity(Gravity.CENTER);w.pad(caption,0,4,0,0);button.addView(caption);
-        w.action(button,w.shape(active?ACCENT_SURFACE:RAISED,15),click);button.setContentDescription(label+" for "+Market.text(game,"title"));
+        LinearLayout button=w.row();button.setGravity(Gravity.CENTER);
+        w.pad(button,6,0,6,0);
+        int iconColor=active?LILAC:MUTED;
+        button.addView(new Icon(a,icon,iconColor),new LinearLayout.LayoutParams(w.dp(15),w.dp(15)));
+        TextView caption=w.text(label,11.5f,active?LILAC:WHITE,true);
+        caption.setSingleLine();caption.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        caption.setPadding(w.dp(4),0,0,0);button.addView(caption);
+        android.graphics.drawable.GradientDrawable bg=active
+                ?w.bordered(ACCENT_SURFACE,ACCENT,1,20)
+                :w.bordered(RAISED,LINE,1,20);
+        w.action(button,bg,click);button.setContentDescription(label+" for "+Market.text(game,"title"));
         button.setSelected(active);
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,w.dp(54),1);
-        if(parent.getChildCount()>0)lp.setMarginStart(w.dp(10));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,w.dp(38),1);
+        if(parent.getChildCount()>0)lp.setMarginStart(w.dp(6));
         parent.addView(button,lp);
     }
     private void paintTabs(boolean reveal){
@@ -236,7 +243,7 @@ final class GamePage {
         });
     }
     void credentialsChanged(){requestGeneration++;waiting.clear();loaded.clear();}
-    private void line(LinearLayout box,String value,int size,int color,boolean bold,int top){
+    private void line(LinearLayout box,String value,float size,int color,boolean bold,int top){
         if(value.isEmpty())return;TextView v=w.text(value,size,color,bold);w.pad(v,0,top,0,0);box.addView(v);
     }
     private void button(LinearLayout box,String label,Runnable click){
@@ -272,14 +279,29 @@ final class GamePage {
         });
     }
     private void offers(){
-        LinearLayout heading=w.row();w.pad(heading,0,6,0,0);content.addView(heading);
-        heading.addView(w.text("Prices",19,WHITE,true),w.flex());
-        String choice=DrmFilter.label(selectedDrm);
-        TextView filter=w.text("DRM · "+choice+"  ▾",13,LILAC,true);filter.setGravity(Gravity.CENTER);
-        w.pad(filter,12,0,12,0);w.action(filter,w.shape(PANEL,12),this::chooseDrm);
-        filter.setContentDescription("Filter by DRM, "+choice);heading.addView(filter,new LinearLayout.LayoutParams(-2,w.dp(44)));
-        if(!offerMessage.isEmpty())line(content,offerMessage,13,LILAC,false,6);
         List<JSONObject> rows=Market.offers(game,platform);
+        List<JSONObject> filtered=new ArrayList<>();
+        for(JSONObject row:rows)if(DrmFilter.matches(row,selectedDrm))filtered.add(row);
+        JSONObject bestOffer=Market.best(game,platform,selectedDrm);
+        int bestShop=bestOffer==null?-1:bestOffer.optInt("shopId",-1);
+
+        LinearLayout heading=w.row();heading.setGravity(Gravity.CENTER_VERTICAL);
+        w.pad(heading,0,14,0,4);content.addView(heading);
+        LinearLayout titleWrap=w.row();titleWrap.setGravity(Gravity.CENTER_VERTICAL);
+        titleWrap.addView(w.text("Prices",17,WHITE,true));
+        if(!filtered.isEmpty()){
+            TextView count=w.text(" ("+filtered.size()+")",14,MUTED,false);
+            titleWrap.addView(count);
+        }
+        heading.addView(titleWrap,w.flex());
+
+        String choice=DrmFilter.label(selectedDrm);
+        TextView filter=w.text("DRM · "+choice+"  ▾",12,LILAC,true);filter.setGravity(Gravity.CENTER);
+        w.pad(filter,12,0,12,0);w.action(filter,w.bordered(PANEL,LINE,1,18),this::chooseDrm);
+        filter.setContentDescription("Filter by DRM, "+choice);
+        heading.addView(filter,new LinearLayout.LayoutParams(-2,w.dp(34)));
+
+        if(!offerMessage.isEmpty())line(content,offerMessage,13,LILAC,false,6);
         Map<Integer,JSONObject> storeRecords=new LinkedHashMap<>();
         for(JSONObject item:Market.objects(rowsFor("lows"))){
             JSONObject shop=item.optJSONObject("shop");
@@ -288,40 +310,105 @@ final class GamePage {
         }
         Set<Integer> displayed=new HashSet<>();
         boolean matched=false;
-        for(JSONObject row:rows){
-            if(!DrmFilter.matches(row,selectedDrm))continue;
+        for(JSONObject row:filtered){
             matched=true;
-            LinearLayout box=card(),head=w.row();box.addView(head);head.addView(w.text(Market.text(row,"shop"),16,WHITE,true),w.flex());
-            boolean verified=row.has("paise");Market.LowPeriod period=Market.lowPeriod(row);
-            TextView amount=w.text(verified?money(row.optLong("paise")):"—",18,WHITE,true);w.priceStyle(amount,period);head.addView(amount);
-            if(!verified)line(box,Market.NO_PRICE,13,MUTED,false,5);
-            else{
-                List<String> tags=new ArrayList<>();if(row.optInt("cut")>0)tags.add("−"+row.optInt("cut")+"% · was "+money(row.optLong("regular")));
-                if(period!=Market.LowPeriod.NONE)tags.add(period.description);
-                if(Market.storeLow(row))tags.add("S · Store low");
-                line(box,String.join("  ·  ",tags),13,period==Market.LowPeriod.NONE?LILAC:lowColor(period),true,5);
-                String coupon=Market.text(row,"voucher");if(!coupon.isEmpty())line(box,"Coupon  "+coupon,14,GREEN,true,6);
-            }
+            boolean verified=row.has("paise");
+            Market.LowPeriod period=Market.lowPeriod(row);
             int shopId=row.optInt("shopId",-1);displayed.add(shopId);
+            String shopName=Market.text(row,"shop");
+            boolean isBest=verified && bestShop>=0 && shopId==bestShop;
+
+            LinearLayout box=w.column();
+            int cardBg=isBest?androidx.core.graphics.ColorUtils.blendARGB(PANEL,ACCENT,.06f):PANEL;
+            int cardStroke=isBest?androidx.core.graphics.ColorUtils.blendARGB(LINE,ACCENT,.55f):LINE;
+            box.setBackground(w.bordered(cardBg,cardStroke,1,14));
+            w.pad(box,13,11,13,11);
+            LinearLayout.LayoutParams boxLp=new LinearLayout.LayoutParams(-1,-2);boxLp.topMargin=w.dp(8);
+            content.addView(box,boxLp);
+
+            // Row 1: Store name + inline status chips on left; old price, cut, current price on right
+            LinearLayout top=w.row();top.setGravity(Gravity.CENTER_VERTICAL);box.addView(top);
+            LinearLayout leftWrap=w.row();leftWrap.setGravity(Gravity.CENTER_VERTICAL);
+            TextView storeTv=w.text(shopName,14.5f,WHITE,true);w.ellipsis(storeTv,1);
+            leftWrap.addView(storeTv);
+
+            if(verified && period!=Market.LowPeriod.NONE){
+                String tierLabel=period==Market.LowPeriod.ALL_TIME||period==Market.LowPeriod.NEAR_ALL?"All-time low"
+                        :period==Market.LowPeriod.YEAR?"1Y low":"3M low";
+                int tc=lowColor(period);
+                TextView pill=miniPill(tierLabel,androidx.core.graphics.ColorUtils.blendARGB(PANEL,tc,.18f),tc,0);
+                LinearLayout.LayoutParams pl=new LinearLayout.LayoutParams(-2,-2);pl.setMarginStart(w.dp(6));
+                leftWrap.addView(pill,pl);
+            }
+            if(verified && Market.storeLow(row)){
+                TextView pill=miniPill("Store low",DARK_GREEN,GREEN,0);
+                LinearLayout.LayoutParams pl=new LinearLayout.LayoutParams(-2,-2);pl.setMarginStart(w.dp(5));
+                leftWrap.addView(pill,pl);
+            }
+            String drm=names(row.optJSONArray("drm"));
+            String drmChip=compactDrmChip(shopName,drm);
+            if(!drmChip.isEmpty() && period==Market.LowPeriod.NONE){
+                TextView pill=miniPill(drmChip,ACCENT_SURFACE,LILAC,0);
+                LinearLayout.LayoutParams pl=new LinearLayout.LayoutParams(-2,-2);pl.setMarginStart(w.dp(6));
+                leftWrap.addView(pill,pl);
+            }
+            top.addView(leftWrap,w.flex());
+
+            LinearLayout priceRight=w.row();priceRight.setGravity(Gravity.CENTER_VERTICAL);
+            priceRight.setPadding(w.dp(6),0,0,0);
+            if(verified && row.optInt("cut")>0){
+                TextView regular=w.text(money(row.optLong("regular")),11,MUTED,false);
+                regular.setPaintFlags(regular.getPaintFlags()|android.graphics.Paint.STRIKE_THRU_TEXT_FLAG);
+                priceRight.addView(regular);
+                TextView cutTv=w.text("−"+row.optInt("cut")+"%",11,GREEN,true);
+                cutTv.setPadding(w.dp(5),0,w.dp(5),0);
+                priceRight.addView(cutTv);
+            }
+            TextView amount=w.text(verified?money(row.optLong("paise")):"—",15.5f,WHITE,true);
+            w.priceStyle(amount,period);
+            priceRight.addView(amount);
+            top.addView(priceRight);
+
+            // Optional coupon line
+            String coupon=Market.text(row,"voucher");
+            if(verified && !coupon.isEmpty()){
+                TextView voucher=w.text("Coupon  "+coupon,11.5f,GREEN,true);
+                voucher.setPadding(0,w.dp(5),0,0);box.addView(voucher);
+            }
+
+            // Row 2: Compact metadata (Store low, DRM if not shown above, updated, ends) + Open pill
             JSONObject storeRecord=storeRecords.get(shopId);
             long low=row.optLong("storeLow",-1);
             if(storeRecord!=null){
                 long historical=Market.nativeAmount(storeRecord.optJSONObject("shop"),storeRecord.optJSONObject("price"));
                 low=low<0?historical:Math.min(low,historical);
             }
-            line(box,"Store all-time low  ·  "+(low<0?"Unavailable":money(low)),13,LILAC,true,5);
-            String drm=names(row.optJSONArray("drm"));if(!drm.isEmpty())line(box,"Activation  ·  "+drm,12,MUTED,false,4);
-            List<String> dates=new ArrayList<>();
-            if(!Market.text(row,"updated").isEmpty())dates.add("Updated "+age(Market.text(row,"updated")).toLowerCase(Locale.ROOT));
-            if(row.optLong("cachedAt")>0)dates.add("Checked "+date(Instant.ofEpochSecond(row.optLong("cachedAt")).toString()));
-            if(row.optLong("expiry")>0)dates.add("Ends "+date(Instant.ofEpochSecond(row.optLong("expiry")).toString()));
-            LinearLayout footer=w.row();box.addView(footer);
-            footer.addView(w.text(String.join(" · ",dates),11,MUTED,false),w.flex());
+            List<String> meta=new ArrayList<>();
+            if(!verified)meta.add(Market.NO_PRICE);
+            if(low>=0)meta.add("Store low "+money(low));
+            if(!drmChip.isEmpty() && period!=Market.LowPeriod.NONE)meta.add(drmChip);
+            if(!Market.text(row,"updated").isEmpty())meta.add("Updated "+age(Market.text(row,"updated")).toLowerCase(Locale.ROOT));
+            if(row.optLong("cachedAt")>0)meta.add("Checked "+shortDate(row.optLong("cachedAt")));
+            if(row.optLong("expiry")>0)meta.add("Ends "+shortDate(row.optLong("expiry")));
+
+            LinearLayout footer=w.row();footer.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams footLp=new LinearLayout.LayoutParams(-1,-2);footLp.topMargin=w.dp(7);
+            box.addView(footer,footLp);
+            TextView metaTv=w.text(String.join(" · ",meta),11,MUTED,false);
+            w.ellipsis(metaTv,2);footer.addView(metaTv,w.flex());
+
             Uri retailer=Uri.parse(Market.text(row,"url"));
             if("https".equalsIgnoreCase(retailer.getScheme()) && retailer.getHost()!=null && retailer.getUserInfo()==null && !MainActivity.providerPage(retailer)){
-                TextView open=w.text("Open store ↗",12,LILAC,true);open.setGravity(Gravity.CENTER);
-                w.pad(open,8,0,3,0);w.action(open,w.shape(PANEL,8),()->a.open(retailer));
-                open.setContentDescription("Open "+Market.text(row,"shop"));footer.addView(open,new LinearLayout.LayoutParams(-2,w.dp(44)));
+                LinearLayout open=w.row();open.setGravity(Gravity.CENTER);
+                w.pad(open,12,6,11,6);open.setMinimumHeight(w.dp(32));
+                open.addView(w.text("Open",12,isBest?LILAC:WHITE,true));
+                Icon ext=new Icon(a,"external",isBest?LILAC:MUTED);
+                LinearLayout.LayoutParams extLp=new LinearLayout.LayoutParams(w.dp(12),w.dp(12));extLp.setMarginStart(w.dp(4));
+                open.addView(ext,extLp);
+                w.action(open,w.bordered(isBest?ACCENT_SURFACE:RAISED,isBest?ACCENT:LINE,1,10),()->a.open(retailer));
+                open.setContentDescription("Open "+shopName);
+                LinearLayout.LayoutParams opLp=new LinearLayout.LayoutParams(-2,-2);opLp.setMarginStart(w.dp(8));
+                footer.addView(open,opLp);
             }
         }
         if(!matched){
@@ -332,10 +419,32 @@ final class GamePage {
         for(Map.Entry<Integer,JSONObject> entry:storeRecords.entrySet()){
             if(displayed.contains(entry.getKey()))continue;
             JSONObject value=entry.getValue(),shop=value.optJSONObject("shop");
-            LinearLayout box=card();line(box,Market.text(shop,"name"),16,WHITE,true,0);
-            line(box,"Current  ·  "+Market.NO_PRICE,13,MUTED,false,4);
-            line(box,"Store all-time low  ·  "+money(Market.nativeAmount(shop,value.optJSONObject("price"))),13,LILAC,true,5);
+            LinearLayout box=card();
+            LinearLayout top=w.row();box.addView(top);
+            top.addView(w.text(Market.text(shop,"name"),14.5f,WHITE,true),w.flex());
+            top.addView(w.text("—",14,MUTED,true));
+            line(box,Market.NO_PRICE+"  ·  Store low "+money(Market.nativeAmount(shop,value.optJSONObject("price"))),11.5f,MUTED,false,4);
         }
+    }
+    private TextView miniPill(String label,int bg,int fg,int stroke){
+        TextView v=w.text(label,9.5f,fg,true);
+        w.pad(v,6,2,6,2);v.setGravity(Gravity.CENTER);
+        v.setBackground(w.bordered(bg,stroke,stroke==0?0:1,5));
+        return v;
+    }
+    private static String compactDrmChip(String shop,String drm){
+        if(drm.isEmpty())return "";
+        if(drm.toLowerCase(Locale.ROOT).contains("drm free") || drm.toLowerCase(Locale.ROOT).contains("drm-free"))return "DRM-Free";
+        String first=drm.contains(" · ")?drm.substring(0,drm.indexOf(" · ")):drm;
+        if(shop.toLowerCase(Locale.ROOT).contains(first.toLowerCase(Locale.ROOT)))return "";
+        return first+" Key";
+    }
+    private static String shortDate(long epochSec){
+        try{
+            java.time.LocalDate d=Instant.ofEpochSecond(epochSec).atZone(java.time.ZoneId.systemDefault()).toLocalDate();
+            boolean sameYear=d.getYear()==java.time.LocalDate.now().getYear();
+            return d.format(java.time.format.DateTimeFormatter.ofPattern(sameYear?"MMM d":"MMM d, yyyy",Locale.ENGLISH));
+        }catch(Exception e){return date(Instant.ofEpochSecond(epochSec).toString());}
     }
     private void related(JSONArray rows){
         if(rows.length()==0)line(content,"No matching titles returned.",14,MUTED,false,10);
@@ -353,14 +462,28 @@ final class GamePage {
         String steamPath=Market.text(item,"steamPath");
         boolean external=Market.text(item,"id").isEmpty();
         if(external && !steamPath.matches("(bundle|sub)/[0-9]+"))return;
-        LinearLayout row=w.row();w.pad(row,7,5,8,5);
-        ImageView art=w.artView();row.addView(art,new LinearLayout.LayoutParams(w.dp(63),w.dp(38)));w.art(art,item,"banner145","banner300","boxart");
-        LinearLayout caption=w.column();w.pad(caption,9,0,2,0);row.addView(caption,w.flex());
-        line(caption,Market.text(item,"title"),14,WHITE,true,0);JSONObject offer=Market.best(item,Market.ALL,selectedDrm);
+        LinearLayout row=w.row();row.setGravity(Gravity.CENTER_VERTICAL);w.pad(row,8,7,9,7);
+        FrameLayout artWrap=new FrameLayout(a);artWrap.setBackground(w.bordered(BG,0,0,7));artWrap.setClipToOutline(true);
+        ImageView art=w.artView();artWrap.addView(art,new FrameLayout.LayoutParams(-1,-1));
+        w.art(art,item,"banner145","banner300","boxart");
+        row.addView(artWrap,new LinearLayout.LayoutParams(w.dp(66),w.dp(38)));
+        LinearLayout caption=w.column();w.pad(caption,10,0,8,0);row.addView(caption,w.flex());
+        TextView titleTv=w.text(Market.text(item,"title"),13.5f,WHITE,true);w.ellipsis(titleTv,1);caption.addView(titleTv);
+        JSONObject offer=Market.best(item,Market.ALL,selectedDrm);
         String itemType=Market.text(item,"type");
-        line(caption,offer==null?("included".equals(itemType)?"Included":itemType.toUpperCase(Locale.ROOT)):money(offer.optLong("paise"))+"  ·  "+Market.text(offer,"shop"),12,MUTED,false,3);
-        w.action(row,w.shape(PANEL,6),()->{if(external)a.open(Uri.parse("https://store.steampowered.com/"+steamPath+"/"));else screen.openRelated(item);});row.setContentDescription("Open "+Market.text(item,"title"));
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=w.dp(5);box.addView(row,lp);
+        String sub=offer==null?("included".equals(itemType)?"Included":itemType.toUpperCase(Locale.ROOT)):Market.text(offer,"shop");
+        if(!sub.isEmpty()){
+            TextView subTv=w.text(sub,11.5f,MUTED,false);subTv.setPadding(0,w.dp(2),0,0);w.ellipsis(subTv,1);caption.addView(subTv);
+        }
+        if(offer!=null){
+            long p=offer.optLong("paise");
+            TextView priceTv=w.text(money(p),13.5f,p==0?GREEN:WHITE,true);
+            priceTv.setPadding(0,0,w.dp(5),0);row.addView(priceTv);
+        }
+        row.addView(new Icon(a,"next",MUTED),new LinearLayout.LayoutParams(w.dp(13),w.dp(13)));
+        w.action(row,w.bordered(PANEL,LINE,1,12),()->{if(external)a.open(Uri.parse("https://store.steampowered.com/"+steamPath+"/"));else screen.openRelated(item);});
+        row.setContentDescription("Open "+Market.text(item,"title"));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=w.dp(6);box.addView(row,lp);
     }
     private void bundles(JSONArray rows){
         if(rows.length()==0)line(content,"ITAD lists no bundles containing this game.",14,MUTED,false,14);
@@ -423,19 +546,82 @@ final class GamePage {
             if(info()!=null && info().optInt("appid")>0)sections.add("memberships");
         }
         for(String key:sections)if(!loaded.containsKey(key))request(key);
-        line(content,"Price summary",20,WHITE,true,12);
-        LinearLayout box=w.column();content.addView(box);
+
+        // Unified Price Summary card: Current best + Best deal CTA on top, 3-column lows strip below
+        LinearLayout summaryCard=w.column();
+        summaryCard.setBackground(w.bordered(PANEL,LINE,1,16));
+        LinearLayout.LayoutParams scLp=new LinearLayout.LayoutParams(-1,-2);scLp.topMargin=w.dp(10);
+        content.addView(summaryCard,scLp);
+
         JSONObject best=Market.best(game,platform,selectedDrm);
-        summaryRow(box,"Current best",best==null?-1:best.optLong("paise",-1),Market.text(best,"shop"),lowColor(Market.lowPeriod(best)));
+        Market.LowPeriod bestTier=best==null?Market.LowPeriod.NONE:Market.lowPeriod(best);
+        boolean bestPending=best==null && offersPending;
+        LinearLayout heroSum=w.row();heroSum.setGravity(Gravity.CENTER_VERTICAL);
+        w.pad(heroSum,14,13,14,13);summaryCard.addView(heroSum);
+
+        LinearLayout bestCol=w.column();
+        String bestShop=Market.text(best,"shop");
+        TextView bestLbl=w.text(bestShop.isEmpty()?"Current best":"Current best  ·  "+bestShop,12,MUTED,false);
+        w.ellipsis(bestLbl,1);bestCol.addView(bestLbl);
+
+        LinearLayout bestPriceRow=w.row();bestPriceRow.setGravity(Gravity.CENTER_VERTICAL);
+        bestPriceRow.setPadding(0,w.dp(4),0,0);
+        if(best==null || !best.has("paise")){
+            bestPriceRow.addView(w.text(bestPending?"Loading…":"Unavailable",14,MUTED,true));
+        }else{
+            long amt=best.optLong("paise");
+            int priceCol=amt==0?GREEN:(bestTier==Market.LowPeriod.NONE?WHITE:lowColor(bestTier));
+            TextView pTv=w.text(money(amt),24,priceCol,true);
+            bestPriceRow.addView(pTv);
+            if(best.optInt("cut")>0){
+                TextView reg=w.text(money(best.optLong("regular")),12,MUTED,false);
+                reg.setPaintFlags(reg.getPaintFlags()|android.graphics.Paint.STRIKE_THRU_TEXT_FLAG);
+                reg.setPadding(w.dp(8),0,w.dp(7),0);bestPriceRow.addView(reg);
+                int pillCol=bestTier==Market.LowPeriod.NONE?GREEN:lowColor(bestTier);
+                TextView cutPill=miniPill("−"+best.optInt("cut")+"%",androidx.core.graphics.ColorUtils.blendARGB(PANEL,pillCol,.18f),pillCol,0);
+                bestPriceRow.addView(cutPill);
+            }
+        }
+        bestCol.addView(bestPriceRow);
+        heroSum.addView(bestCol,w.flex());
+
+        Uri bestUrl=best==null?Uri.EMPTY:Uri.parse(Market.text(best,"url"));
+        boolean hasBestUrl="https".equalsIgnoreCase(bestUrl.getScheme()) && bestUrl.getHost()!=null && bestUrl.getUserInfo()==null && !MainActivity.providerPage(bestUrl);
+        if(hasBestUrl){
+            LinearLayout cta=w.row();cta.setGravity(Gravity.CENTER);
+            w.pad(cta,14,10,12,10);cta.setMinimumHeight(w.dp(38));
+            cta.addView(w.text("Best deal",12.5f,INK,true));
+            Icon ext=new Icon(a,"external",INK);
+            LinearLayout.LayoutParams extLp=new LinearLayout.LayoutParams(w.dp(13),w.dp(13));extLp.setMarginStart(w.dp(4));
+            cta.addView(ext,extLp);
+            android.graphics.drawable.GradientDrawable ctaBg=new android.graphics.drawable.GradientDrawable(
+                    android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,new int[]{ACCENT,SECONDARY});
+            ctaBg.setCornerRadius(w.dp(19));
+            w.action(cta,ctaBg,()->a.open(bestUrl));
+            cta.setContentDescription("Open best deal at "+bestShop);
+            LinearLayout.LayoutParams ctaLp=new LinearLayout.LayoutParams(-2,-2);ctaLp.setMarginStart(w.dp(10));
+            heroSum.addView(cta,ctaLp);
+        }
+
+        // Hairline divider + 3-column historical lows strip
+        View hDiv=new View(a);hDiv.setBackgroundColor(LINE);
+        summaryCard.addView(hDiv,new LinearLayout.LayoutParams(-1,w.dp(1)));
+
+        LinearLayout lowsStrip=w.row();summaryCard.addView(lowsStrip);
         JSONObject record=loaded.get("record");
         PriceRecords records=new PriceRecords(game,record==null?null:record.optJSONObject("data"),rowsFor("lows"),rowsFor("historyAll"));
+        String[] lowLabels={"All-time low","1 year low","3 months low"};
+        Market.LowPeriod[] lowTiers={Market.LowPeriod.ALL_TIME,Market.LowPeriod.YEAR,Market.LowPeriod.QUARTER};
         for(int i=0;i<3;i++){
+            if(i>0){
+                View vDiv=new View(a);vDiv.setBackgroundColor(LINE);
+                lowsStrip.addView(vDiv,new LinearLayout.LayoutParams(w.dp(1),-1));
+            }
             PriceRecords.Low low=records.period(i);
             if(low!=null && low.time.isEmpty() && loadingPriceHistory())low=null;
-            String detail=low==null?"":String.join("  ·  ",nonempty(low.store,localPriceDate(low.time)));
-            summaryRow(box,new String[]{"All-time low","1 year low","3 months low"}[i],low==null?-1:low.amount,detail,
-                lowColor(new Market.LowPeriod[]{Market.LowPeriod.ALL_TIME,Market.LowPeriod.YEAR,Market.LowPeriod.QUARTER}[i]));
+            lowColumn(lowsStrip,lowLabels[i],low,lowColor(lowTiers[i]));
         }
+
         offers();
         if(best==null && a.catalogAvailable())button(content,"Search other editions",()->screen.relatedSearch(GameCatalog.seriesQuery(Market.text(game,"title"))));
         List<JSONObject> catalog=Market.objects(relations==null?rowsFor("packs"):relations);
@@ -455,21 +641,23 @@ final class GamePage {
             }else if(!ids.contains(Market.text(item,"id")) && titles.add(GameCatalog.words(Market.text(item,"title"))))packages.add(item);
         }
         if(!included.isEmpty()){
-            line(content,"Included games ("+included.size()+")",17,WHITE,true,12);
+            sectionCountHeader("Included games",included.size(),null,null);
             for(JSONObject item:included)gameRow(content,item);
         }
+        int appid=info()!=null?info().optInt("appid",-1):-1;
+        String steamDlcUrl=appid>0?"https://store.steampowered.com/dlc/"+appid+"/?cc="+PricingRegion.current.country:null;
         if(!dlcs.isEmpty()){
-            line(content,"DLCs",17,WHITE,true,12);
+            sectionCountHeader("DLCs",dlcs.size(),steamDlcUrl!=null?"Steam DLCs":null,steamDlcUrl);
             for(JSONObject item:dlcs)gameRow(content,item);
+        }else if(steamDlcUrl!=null){
+            sectionCountHeader("DLCs",0,"Steam DLCs",steamDlcUrl);
         }
         if(!packages.isEmpty()){
-            line(content,"Packages",17,WHITE,true,12);
+            sectionCountHeader("Packages",packages.size(),null,null);
             for(JSONObject item:packages)gameRow(content,item);
         }
-        if(info()!=null && info().optInt("appid",-1)>0)
-            link(content,"Browse this game’s DLC on Steam","https://store.steampowered.com/dlc/"+info().optInt("appid")+"/?cc="+PricingRegion.current.country);
         JSONArray bundles=rowsFor("bundles");
-        if(bundles!=null){line(content,"Bundles",19,WHITE,true,18);bundles(bundles);}
+        if(bundles!=null){sectionCountHeader("Bundles",bundles.length(),null,null);bundles(bundles);}
         boolean needsKey=false,failed=false;
         for(String key:sections){
             JSONObject page=loaded.get(key);
@@ -484,15 +672,41 @@ final class GamePage {
         });
         if(!waiting.isEmpty())content.addView(w.loadingRows("Loading game details"));
     }
-    private void summaryRow(LinearLayout box,String name,long amount,String detail,int color){
-        LinearLayout row=box.getChildCount()==0?null:(LinearLayout)box.getChildAt(box.getChildCount()-1);
-        if(row==null || row.getChildCount()==2){row=w.row();box.addView(row);}
-        LinearLayout tile=w.column();tile.setBackground(w.shape(PANEL,16));w.pad(tile,13,11,13,11);
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-1,1);lp.setMargins(row.getChildCount()==0?0:w.dp(5),w.dp(6),row.getChildCount()==0?w.dp(5):0,w.dp(6));row.addView(tile,lp);
-        line(tile,name,13,MUTED,false,0);
-        boolean pending=amount<0 && (loadingPriceHistory() || ("Current best".equals(name) && offersPending));
-        line(tile,amount<0?(pending?"Loading…":"Unavailable"):money(amount),amount<0?13:21,amount<0?MUTED:color,true,3);
-        line(tile,detail,11,MUTED,false,4);
+    private void sectionCountHeader(String title,int count,String linkLabel,String url){
+        LinearLayout row=w.row();row.setGravity(Gravity.CENTER_VERTICAL);
+        w.pad(row,0,16,0,2);content.addView(row);
+        LinearLayout titleWrap=w.row();titleWrap.setGravity(Gravity.CENTER_VERTICAL);
+        titleWrap.addView(w.text(title,16,WHITE,true));
+        if(count>0)titleWrap.addView(w.text(" ("+count+")",13,MUTED,false));
+        row.addView(titleWrap,w.flex());
+        if(linkLabel!=null && url!=null){
+            Uri uri=Uri.parse(url);
+            LinearLayout link=w.row();link.setGravity(Gravity.CENTER_VERTICAL);w.pad(link,6,4,2,4);
+            link.addView(w.text(linkLabel,12,LILAC,true));
+            Icon ext=new Icon(a,"external",LILAC);
+            LinearLayout.LayoutParams extLp=new LinearLayout.LayoutParams(w.dp(12),w.dp(12));extLp.setMarginStart(w.dp(4));
+            link.addView(ext,extLp);
+            w.action(link,w.bordered(android.graphics.Color.TRANSPARENT,android.graphics.Color.TRANSPARENT,0,8),()->a.open(uri));
+            row.addView(link);
+        }
+    }
+    private void lowColumn(LinearLayout strip,String label,PriceRecords.Low low,int color){
+        LinearLayout cell=w.column();w.pad(cell,11,10,9,11);
+        line(cell,label,10.5f,MUTED,false,0);
+        boolean pending=low==null && loadingPriceHistory();
+        line(cell,low==null?(pending?"Loading…":"—"):money(low.amount),low==null?12:15,low==null?MUTED:color,true,4);
+        if(low!=null){
+            if(!low.store.isEmpty()){
+                TextView storeTv=w.text(low.store,11,0xffcbd5e1,false);
+                storeTv.setPadding(0,w.dp(3),0,0);w.ellipsis(storeTv,1);cell.addView(storeTv);
+            }
+            String when=localPriceDate(low.time);
+            if(!when.isEmpty()){
+                TextView dateTv=w.text(when,10,MUTED,false);
+                dateTv.setPadding(0,w.dp(1),0,0);w.ellipsis(dateTv,1);cell.addView(dateTv);
+            }
+        }
+        strip.addView(cell,new LinearLayout.LayoutParams(0,-2,1));
     }
     private boolean loadingPriceHistory(){
         return a.catalogAvailable() && (waiting.contains("record") || waiting.contains("lows") || waiting.contains("historyAll"));
@@ -543,40 +757,200 @@ final class GamePage {
     private void about(JSONObject info){
         JSONObject page=loaded.get("editorial"),detail=page==null?null:page.optJSONObject("data");
         JSONObject summary=detail==null?null:detail.optJSONObject("summary");
-        line(content,"About "+Market.text(info,"title"),18,WHITE,true,10);
+        String titleText=Market.text(info,"title");
         String text=Market.text(summary,"text");
-        line(content,text,14,WHITE,false,5);
-        if(!text.isEmpty())line(content,Market.text(summary,"author"),10,MUTED,false,2);
-        if(page==null)line(content,"Loading summary and play times…",12,MUTED,false,5);
-        else if(page.has("message"))button(content,"Retry summary and play times",()->{loaded.remove("editorial");paintContent();});
+        String author=Market.text(summary,"author");
+
+        // Collapsible About summary card
+        LinearLayout descCard=w.column();
+        descCard.setBackground(w.bordered(PANEL,LINE,1,16));
+        w.pad(descCard,14,13,14,12);
+        LinearLayout.LayoutParams dcLp=new LinearLayout.LayoutParams(-1,-2);dcLp.topMargin=w.dp(10);
+        content.addView(descCard,dcLp);
+
+        line(descCard,"About "+titleText,16,WHITE,true,0);
+        if(!text.isEmpty()){
+            boolean canCollapse=text.length()>210;
+            TextView bodyTv=w.text(text,13.5f,0xffd7dde8,false);
+            bodyTv.setLineSpacing(w.dp(2),1.06f);
+            bodyTv.setPadding(0,w.dp(7),0,0);
+            if(canCollapse && !aboutExpanded){
+                bodyTv.setMaxLines(4);
+                bodyTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            }
+            descCard.addView(bodyTv);
+
+            if(!author.isEmpty() || canCollapse){
+                LinearLayout footer=w.row();footer.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams fLp=new LinearLayout.LayoutParams(-1,-2);fLp.topMargin=w.dp(9);
+                descCard.addView(footer,fLp);
+                TextView srcTv=w.text(author.isEmpty()?"":"Source: "+author,11,MUTED,false);
+                w.ellipsis(srcTv,1);footer.addView(srcTv,w.flex());
+                if(canCollapse){
+                    TextView toggle=w.text(aboutExpanded?"Show less":"Read more",12,LILAC,true);
+                    w.pad(toggle,8,4,2,4);
+                    w.action(toggle,w.bordered(android.graphics.Color.TRANSPARENT,android.graphics.Color.TRANSPARENT,0,8),()->{
+                        aboutExpanded=!aboutExpanded;paintContent();
+                    });
+                    footer.addView(toggle);
+                }
+            }
+        }else if(page==null){
+            line(descCard,"Loading summary and play times…",12.5f,MUTED,false,6);
+        }else if(page.has("message")){
+            button(descCard,"Retry summary and play times",()->{loaded.remove("editorial");paintContent();});
+        }else{
+            line(descCard,"No description available.",12.5f,MUTED,false,6);
+        }
+
+        // Ratings box kept unchanged as requested
         List<JSONObject> reviews=Market.objects(info.optJSONArray("reviews"));
         HorizontalScrollView strip=new HorizontalScrollView(a);strip.setHorizontalScrollBarEnabled(false);
         LinearLayout scores=w.row();strip.addView(scores);
         for(JSONObject r:reviews)if(validScore(r))rating(scores,r,false);
         if(scores.getChildCount()>0){
-            line(content,"Ratings",15,WHITE,true,12);w.pad(strip,0,5,0,0);content.addView(strip);
+            line(content,"Ratings",15,WHITE,true,14);w.pad(strip,0,6,0,0);content.addView(strip);
         }
+
+        // HowLongToBeat card with proportional colored bars
         JSONObject times=detail==null?null:detail.optJSONObject("hltb");
-        LinearLayout play=w.row();play.setBaselineAligned(false);
-        String[] fields={"main","extra","complete","all"},labels={"Main story","Main + sides","Completionist","All styles"};
-        for(int i=0;times!=null && i<fields.length;i++){
-            String time=duration(times.optLong(fields[i]));if(time.isEmpty())continue;
-            LinearLayout cell=w.column();line(cell,time,15,WHITE,true,0);line(cell,labels[i],10,MUTED,false,0);play.addView(cell,w.flex());
+        String[] fields={"main","extra","complete","all"};
+        String[] labels={"Main story","Main + sides","Completionist","All styles"};
+        int[] barColors={ACCENT,LILAC,0xfff43f5e,GREEN};
+        long maxSec=0;
+        for(String f:fields)if(times!=null)maxSec=Math.max(maxSec,times.optLong(f,0));
+        if(times!=null && maxSec>0){
+            LinearLayout hHeader=w.row();hHeader.setGravity(Gravity.CENTER_VERTICAL);
+            w.pad(hHeader,0,16,0,6);content.addView(hHeader);
+            hHeader.addView(w.text("HowLongToBeat",15,WHITE,true),w.flex());
+            hHeader.addView(w.text("Avg. playtime",11,MUTED,false));
+
+            LinearLayout hCard=w.column();
+            hCard.setBackground(w.bordered(PANEL,LINE,1,16));
+            w.pad(hCard,13,12,13,12);content.addView(hCard);
+
+            LinearLayout play=w.row();play.setBaselineAligned(false);hCard.addView(play);
+            for(int i=0;i<fields.length;i++){
+                long sec=times.optLong(fields[i],0);
+                String time=duration(sec);if(time.isEmpty())continue;
+                LinearLayout cell=w.column();
+                LinearLayout.LayoutParams cellLp=new LinearLayout.LayoutParams(0,-2,1);
+                if(play.getChildCount()>0)cellLp.setMarginStart(w.dp(10));
+                line(cell,time,14.5f,WHITE,true,0);
+
+                // Proportional thin bar track + fill
+                FrameLayout track=new FrameLayout(a);
+                track.setBackground(w.bordered(RAISED,0,0,3));
+                LinearLayout.LayoutParams trLp=new LinearLayout.LayoutParams(-1,w.dp(3.5f));
+                trLp.topMargin=w.dp(6);cell.addView(track,trLp);
+                float ratio=Math.max(.08f,Math.min(1f,(float)sec/(float)maxSec));
+                View fill=new View(a);fill.setBackground(w.bordered(barColors[i],0,0,3));
+                track.post(()->{
+                    int fw=Math.max(w.dp(4),Math.round(track.getWidth()*ratio));
+                    fill.setLayoutParams(new FrameLayout.LayoutParams(fw,-1));
+                });
+                track.addView(fill,new FrameLayout.LayoutParams(0,-1));
+
+                line(cell,labels[i],10,MUTED,false,5);
+                play.addView(cell,cellLp);
+            }
         }
-        if(play.getChildCount()>0){
-            line(content,"HowLongToBeat",15,WHITE,true,12);w.pad(play,0,5,0,0);content.addView(play);
+
+        // Metadata & Tags chip card
+        String relDate=Market.text(info,"releaseDate");
+        String devPub=names(info.optJSONArray("developers"));
+        String publisher=names(info.optJSONArray("publishers"));
+        String devPubDisplay=devPub.isEmpty()?publisher:(publisher.isEmpty()||devPub.equalsIgnoreCase(publisher)?devPub:devPub+" · "+publisher);
+
+        List<String> tagList=new ArrayList<>();
+        JSONArray rawTags=info.optJSONArray("tags");
+        if(rawTags!=null)for(int i=0;i<rawTags.length();i++){
+            Object raw=rawTags.opt(i);
+            String s=raw instanceof JSONObject?Market.text((JSONObject)raw,"name"):raw instanceof String?(String)raw:"";
+            if(!s.isEmpty() && !tagList.contains(s))tagList.add(s);
         }
-        line(content,String.join("  ·  ",nonempty(Market.text(info,"releaseDate"),names(info.optJSONArray("developers")))),13,LILAC,true,12);
-        String publisher=names(info.optJSONArray("publishers"));if(!publisher.isEmpty())line(content,"Published by "+publisher,12,MUTED,false,3);
-        line(content,names(info.optJSONArray("tags")),12,MUTED,false,3);
-        List<String> features=new ArrayList<>();
-        if(info.optBoolean("earlyAccess"))features.add("Early access");
-        if(info.optBoolean("achievements"))features.add("Achievements");
-        if(info.optBoolean("tradingCards"))features.add("Trading cards");
-        if(info.optBoolean("mature"))features.add("Mature content");
-        line(content,String.join(" · ",features),12,MUTED,false,3);
+        if(info.optBoolean("earlyAccess"))tagList.add("Early access");
+        if(info.optBoolean("achievements"))tagList.add("Achievements");
+        if(info.optBoolean("tradingCards"))tagList.add("Trading cards");
+        if(info.optBoolean("mature"))tagList.add("Mature content");
+
+        if(!relDate.isEmpty() || !devPubDisplay.isEmpty() || !tagList.isEmpty()){
+            LinearLayout metaCard=w.column();
+            metaCard.setBackground(w.bordered(PANEL,LINE,1,16));
+            w.pad(metaCard,14,13,14,13);
+            LinearLayout.LayoutParams mcLp=new LinearLayout.LayoutParams(-1,-2);mcLp.topMargin=w.dp(12);
+            content.addView(metaCard,mcLp);
+
+            if(!relDate.isEmpty() || !devPubDisplay.isEmpty()){
+                LinearLayout topRow=w.row();topRow.setGravity(Gravity.TOP);metaCard.addView(topRow);
+                LinearLayout leftCol=w.column();
+                line(leftCol,"Release date",10.5f,MUTED,false,0);
+                line(leftCol,relDate.isEmpty()?"—":relDate,13,WHITE,true,3);
+                topRow.addView(leftCol,w.flex());
+
+                LinearLayout rightCol=w.column();rightCol.setPadding(w.dp(12),0,0,0);
+                line(rightCol,"Developer / Publisher",10.5f,MUTED,false,0);
+                TextView dpTv=w.text(devPubDisplay.isEmpty()?"—":devPubDisplay,13,LILAC,true);
+                dpTv.setPadding(0,w.dp(3),0,0);w.ellipsis(dpTv,2);rightCol.addView(dpTv);
+                topRow.addView(rightCol,w.flex());
+            }
+
+            if(!tagList.isEmpty()){
+                if(!relDate.isEmpty() || !devPubDisplay.isEmpty()){
+                    View div=new View(a);div.setBackgroundColor(LINE);
+                    LinearLayout.LayoutParams dvLp=new LinearLayout.LayoutParams(-1,w.dp(1));
+                    dvLp.topMargin=w.dp(11);dvLp.bottomMargin=w.dp(10);
+                    metaCard.addView(div,dvLp);
+                }
+                line(metaCard,"Tags & Features",11,MUTED,true,0);
+                WrapLayout chips=new WrapLayout(a,w.dp(6),w.dp(6));
+                LinearLayout.LayoutParams chLp=new LinearLayout.LayoutParams(-1,-2);chLp.topMargin=w.dp(8);
+                for(String tag:tagList){
+                    TextView chip=w.text(tag,11,0xffcbd5e1,false);
+                    w.pad(chip,10,5,10,5);
+                    chip.setBackground(w.bordered(RAISED,LINE,1,14));
+                    chips.addView(chip);
+                }
+                metaCard.addView(chips,chLp);
+            }
+        }
+
         button(content,"Your ITAD game note",()->a.editGameNote(game));
         int appid=info.optInt("appid",-1);if(appid>0)link(content,"Store description and media","https://store.steampowered.com/app/"+appid+"/?cc="+PricingRegion.current.country);
+    }
+
+    /** Lightweight wrapping chip container for tags and features. */
+    private static final class WrapLayout extends android.view.ViewGroup {
+        private final int hGap,vGap;
+        WrapLayout(android.content.Context c,int hGap,int vGap){super(c);this.hGap=hGap;this.vGap=vGap;}
+        @Override protected void onMeasure(int widthSpec,int heightSpec){
+            int maxW=MeasureSpec.getSize(widthSpec)-getPaddingLeft()-getPaddingRight();
+            int x=0,y=getPaddingTop(),rowH=0;
+            for(int i=0;i<getChildCount();i++){
+                View child=getChildAt(i);
+                if(child.getVisibility()==GONE)continue;
+                measureChild(child,MeasureSpec.makeMeasureSpec(maxW,MeasureSpec.AT_MOST),MeasureSpec.UNSPECIFIED);
+                int cw=child.getMeasuredWidth(),ch=child.getMeasuredHeight();
+                if(x>0 && x+cw>maxW){y+=rowH+vGap;x=0;rowH=0;}
+                x+=cw+hGap;rowH=Math.max(rowH,ch);
+            }
+            setMeasuredDimension(resolveSize(MeasureSpec.getSize(widthSpec),widthSpec),
+                    resolveSize(y+rowH+getPaddingBottom(),heightSpec));
+        }
+        @Override protected void onLayout(boolean changed,int l,int t,int r,int b){
+            int maxW=r-l-getPaddingLeft()-getPaddingRight();
+            int x=getPaddingLeft(),y=getPaddingTop(),rowH=0;
+            for(int i=0;i<getChildCount();i++){
+                View child=getChildAt(i);
+                if(child.getVisibility()==GONE)continue;
+                int cw=child.getMeasuredWidth(),ch=child.getMeasuredHeight();
+                if(x>getPaddingLeft() && x-getPaddingLeft()+cw>maxW){
+                    y+=rowH+vGap;x=getPaddingLeft();rowH=0;
+                }
+                child.layout(x,y,x+cw,y+ch);
+                x+=cw+hGap;rowH=Math.max(rowH,ch);
+            }
+        }
     }
     private void stats(JSONObject data){
         JSONObject info=info(),stats=info==null?null:info.optJSONObject("stats");
