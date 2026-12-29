@@ -36,7 +36,7 @@ The test command bundles the Worker without deploying it, then exercises it in M
 3. Log in to the owner-controlled Cloudflare account with `npx wrangler login`. Use `npx wrangler secret put ITAD_API_KEY` and enter the approved key at the prompt. Confirm the account and staging Worker name before deploying with `npx wrangler deploy`. Use the URL Wrangler prints for the Android staging integration. [Cloudflare secrets setup](https://developers.cloudflare.com/workers/configuration/secrets/)
 4. Smoke-test with an approved ITAD pilot account, then use the staging URL when wiring Android. Search and price caching default to zero. Enable them separately with `SEARCH_CACHE_SECONDS` and `PRICE_CACHE_SECONDS` once cache lifetimes are confirmed. Monitor hosted CPU and response sizes during the pilot.
 
-The Worker validates sessions through ITAD and can reuse a successful profile check for up to 30 seconds, keyed by a hash of the access token. Pilot membership is checked on every request. To remove pilot access, remove the username from `ITAD_PILOT_USERNAMES` and redeploy.
+The Worker validates sessions through ITAD and can reuse a successful profile check for up to 5 minutes (capped by the token's `exp`), keyed by a hash of the access token. Pilot membership is checked on every request. To remove pilot access, remove the username from `ITAD_PILOT_USERNAMES` and redeploy.
 
 ## Android pilot build
 

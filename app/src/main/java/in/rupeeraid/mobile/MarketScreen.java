@@ -70,6 +70,7 @@ final class MarketScreen {
     private final Set<Long> runningLookups=new HashSet<>();
     private String searchStatus="",attempted="";
     private final Runnable localTask=this::matchSaved,remoteTask=this::lookup;
+    private Runnable splashRunnable;
 
     private boolean scopedList(){return Arrays.asList("wishlist","deals","library").contains(section.equals("search")?returnFromSearch:section);}
     private boolean scopedSearch(){return section.equals("search") && scopedList();}
@@ -78,7 +79,21 @@ final class MarketScreen {
         active=false;attempted="";revision++;typing.removeCallbacks(localTask);typing.removeCallbacks(remoteTask);status();
     }
     void resumeSearch(){active=true;if(searching())queueSearch();}
-    void dispose(){pauseSearch();matcher.shutdownNow();}
+    void dispose(){
+        pauseSearch();
+        typing.removeCallbacksAndMessages(null);
+        if(navSlide!=null){navSlide.cancel();navSlide=null;}
+        syncIcon.clearAnimation();
+        stage.animate().cancel();
+        if(splash!=null){
+            if(splashRunnable!=null){splash.removeCallbacks(splashRunnable);splashRunnable=null;}
+            splash.animate().cancel();
+            if(splash.getParent() instanceof ViewGroup)((ViewGroup)splash.getParent()).removeView(splash);
+            splash=null;
+        }
+        MarketWidgets.dismissDialogs(a);
+        matcher.shutdownNow();
+    }
     private void queueSearch(){
         revision++;typing.removeCallbacks(localTask);typing.removeCallbacks(remoteTask);
         if(!searching()){status();return;}
@@ -90,11 +105,14 @@ final class MarketScreen {
         status();
     }
     private void matchSaved(){
+        if(matcher.isShutdown())return;
         long generation=revision;String term=query;JSONObject snapshot=a.data;
+        boolean scoped=scopedSearch();String scope=returnFromSearch,sort=order;
+        Set<String> activeDrm=new LinkedHashSet<>(wishlistDrm==null?drm:wishlistDrm);
         matcher.execute(()->{
             if(revision!=generation)return;
             if(indexedSnapshot!=snapshot){index=new TitleIndex(snapshot);indexedSnapshot=snapshot;}
-            List<JSONObject> hits=scopedSearch()?Market.rows(snapshot,returnFromSearch,Market.ALL,term,order,false,wishlistDrm==null?drm:wishlistDrm):index.suggestions(term);
+            List<JSONObject> hits=scoped?Market.rows(snapshot,scope,Market.ALL,term,sort,false,activeDrm):index.suggestions(term);
             typing.post(()->{if(revision==generation && searching()){localHits=hits;updateSearchList();}});
         });
     }
@@ -154,13 +172,13 @@ final class MarketScreen {
         FrameLayout viewport=new FrameLayout(a);root.addView(viewport,new LinearLayout.LayoutParams(-1,0,1));
         stage=new FrameLayout(a);stage.setBackgroundColor(BG);viewport.addView(stage);
         nav=new LinearLayout(a){
-            private final GradientDrawable marker=w.shape(ACCENT_SURFACE,16);
+            private final GradientDrawable marker=w.bordered(ACCENT_SURFACE,ACCENT,1,16);
             @Override protected void dispatchDraw(android.graphics.Canvas canvas){
                 if(navTarget>=0 && getChildCount()==4){
                     View first=getChildAt(0),last=getChildAt(3);
                     int left=Math.round(first.getLeft()+(last.getLeft()-first.getLeft())*navPosition/3f);
                     marker.setBounds(left,first.getTop(),left+first.getWidth(),first.getBottom());
-                    marker.setStroke(w.dp(1),ACCENT);marker.draw(canvas);
+                    marker.draw(canvas);
                 }
                 super.dispatchDraw(canvas);
             }
@@ -171,7 +189,7 @@ final class MarketScreen {
         if(accountAvatar!=null){
             String name=a.accountPrefs().getString("nickname","");
             if(name.isEmpty())name=Market.accountName(a.data);
-            String initial=name.substring(0,name.offsetByCodePoints(0,1)).toUpperCase(Locale.ROOT);
+            String initial=name.isEmpty()?"?":name.substring(0,name.offsetByCodePoints(0,1)).toUpperCase(Locale.ROOT);
             if(!initial.contentEquals(accountAvatar.getText()))accountAvatar.setText(initial);
         }
         if(setupKey!=null)setupKey.setEnabled(!a.busy);
@@ -188,10 +206,13 @@ final class MarketScreen {
             spin.setDuration(850);spin.setRepeatCount(android.view.animation.Animation.INFINITE);
             spin.setInterpolator(new android.view.animation.LinearInterpolator());syncIcon.startAnimation(spin);
         }else if(!manual || !animate)syncIcon.clearAnimation();
-        if(!message.getText().toString().equals(a.note))message.setText(a.note);
+        if(!android.text.TextUtils.equals(message.getText(),a.note))message.setText(a.note);
         message.setVisibility(a.note.isEmpty()?View.GONE:View.VISIBLE);
         if(unreadBadge!=null){
-            int count=0;for(JSONObject e:Market.objects(a.alertState.optJSONArray("inbox")))if(!e.optBoolean("read"))count++;
+            int count=0;JSONArray inbox=a.alertState.optJSONArray("inbox");
+            if(inbox!=null)for(int i=0;i<inbox.length();i++){
+                JSONObject e=inbox.optJSONObject(i);if(e!=null && !e.optBoolean("read"))count++;
+            }
             unreadBadge.setText(count>99?"99+":Integer.toString(count));unreadBadge.setVisibility(count==0?View.GONE:View.VISIBLE);
         }
         clock();
@@ -201,7 +222,8 @@ final class MarketScreen {
         long wait=a.remaining();
         String label=a.busy?"Syncing…":wait==0?"Refresh now":String.format(Locale.ROOT,"Refresh in %d:%02d",wait/60,wait%60);
         if(!label.contentEquals(refreshAction.getText()))refreshAction.setText(label);
-        ((View)refreshAction.getParent().getParent()).setEnabled(!a.busy && wait==0);
+        if(refreshAction.getParent() instanceof View && ((View)refreshAction.getParent()).getParent() instanceof View)
+            ((View)refreshAction.getParent().getParent()).setEnabled(!a.busy && wait==0);
     }
     void reset(){
         section=startupTab();query="";order="search".equals(section)?"Default":defaultSort();selected=null;positions.clear();
@@ -361,11 +383,11 @@ final class MarketScreen {
             queueSearch();
             if(openKeyboard){
                 openKeyboard=false;EditText field=search;
-                field.post(()->{field.requestFocus();((InputMethodManager)a.getSystemService(Context.INPUT_METHOD_SERVICE)).showSoftInput(field,InputMethodManager.SHOW_IMPLICIT);});
+                field.post(()->{if(!a.isFinishing() && !a.isDestroyed()){field.requestFocus();((InputMethodManager)a.getSystemService(Context.INPUT_METHOD_SERVICE)).showSoftInput(field,InputMethodManager.SHOW_IMPLICIT);}});
             }
             return;
         }
-        if(!mode.equals("welcome"))header.addView(w.iconButton("menu","Open navigation menu",this::menu),square(38));
+        header.addView(w.iconButton("menu","Open navigation menu",this::menu),square(38));
         LinearLayout brand=w.row();w.pad(brand,4,0,4,0);
         ImageView logo=brandLogo(40);logo.setElevation(w.dp(5));brand.addView(logo,square(40));
         {
@@ -374,7 +396,6 @@ final class MarketScreen {
             TextView sub=w.text("PC DEALS",9,MUTED,true);sub.setLetterSpacing(.14f);name.addView(sub);brand.addView(name);
         }
         brand.setContentDescription("RupeeRaid home");header.addView(brand);
-        if(mode.equals("welcome"))return;
         w.action(brand,w.shape(BAR,6),()->go("home"));
         View spacer=new View(a);header.addView(spacer,new LinearLayout.LayoutParams(0,1,1));
         header.addView(w.iconButton("search","Search games",()->go("search")),square(42));
@@ -391,15 +412,23 @@ final class MarketScreen {
         TextView word=w.text("",size,WHITE,true);
         android.text.SpannableString name=new android.text.SpannableString("RupeeRaid");
         name.setSpan(new android.text.style.CharacterStyle(){
+            private android.graphics.LinearGradient cached;
+            private float lastStart=-1,lastEnd=-1;
             public void updateDrawState(android.text.TextPaint paint){
                 float start=paint.measureText("Rupee");
-                paint.setShader(new android.graphics.LinearGradient(start,0,start+paint.measureText("Raid"),0,LILAC,SECONDARY,android.graphics.Shader.TileMode.CLAMP));
+                float end=start+paint.measureText("Raid");
+                if(cached==null || start!=lastStart || end!=lastEnd){
+                    lastStart=start;lastEnd=end;
+                    cached=new android.graphics.LinearGradient(start,0,end,0,LILAC,SECONDARY,android.graphics.Shader.TileMode.CLAMP);
+                }
+                paint.setShader(cached);
             }
         },5,9,0);
         word.setText(name);word.setLetterSpacing(-.045f);return word;
     }
     private LinearLayout.LayoutParams square(int size){return new LinearLayout.LayoutParams(w.dp(size),w.dp(size));}
     private void menu(){
+        if(a.isFinishing() || a.isDestroyed())return;
         android.app.Dialog sheet=new android.app.Dialog(a);
         ScrollView scroll=new ScrollView(a);LinearLayout body=w.column();w.pad(body,18,10,18,22);scroll.addView(body);
         body.setBackground(w.shape(PANEL,26));
@@ -443,8 +472,11 @@ final class MarketScreen {
         for(String key:new String[]{"deals","best","free","ignored"})
             settingRow(extra,title(key),"",()->{sheet.dismiss();go(key);});
         sheet.setContentView(scroll);android.view.Window window=sheet.getWindow();
-        window.setBackgroundDrawableResource(android.R.color.transparent);window.setGravity(Gravity.BOTTOM);window.setLayout(-1,-2);
-        window.setDimAmount(.68f);sheet.show();
+        if(window!=null){
+            window.setBackgroundDrawableResource(android.R.color.transparent);window.setGravity(Gravity.BOTTOM);window.setLayout(-1,-2);
+            window.setDimAmount(.68f);
+        }
+        MarketWidgets.showDialog(a,sheet);
         if(motion(a)){scroll.setTranslationY(w.dp(48));scroll.animate().translationY(0).setInterpolator(EASE).setDuration(320).start();}
     }
     private void makeNav(boolean transition){
@@ -524,19 +556,17 @@ final class MarketScreen {
             fill.setPivotX(0);fill.setScaleX(0);fill.animate().scaleX(1).setDuration(600).start();
             rim.setScaleX(.84f);rim.setScaleY(.84f);rim.animate().scaleX(1).scaleY(1).setInterpolator(EASE).setDuration(420).start();
         }
-        cover.postDelayed(()->{if(splash==cover){splashElapsed=true;if(a.ready)finishSplash();}},animate?600:200);
+        splashRunnable=()->{if(splash==cover){splashElapsed=true;if(a.ready)finishSplash();}};
+        cover.postDelayed(splashRunnable,animate?600:200);
     }
     private void finishSplash(){
         if(splash==null || !splashElapsed)return;
-        FrameLayout cover=splash;splashElapsed=false;
+        FrameLayout cover=splash;splashElapsed=false;splashRunnable=null;
         Runnable remove=()->{
             if(cover.getParent() instanceof ViewGroup)((ViewGroup)cover.getParent()).removeView(cover);
             root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);splash=null;
         };
-        if(motion(a))cover.animate().alpha(0).setDuration(220).withEndAction(remove).start();else remove.run();
-    }
-    private void centerText(String value){
-        TextView t=w.text(value,16,MUTED,false);t.setGravity(Gravity.CENTER);stage.addView(t);
+        if(!a.isDestroyed() && motion(a))cover.animate().alpha(0).setDuration(220).withEndAction(remove).start();else remove.run();
     }
     private void browse(){
         listKey=section+"|PC|"+order+"|"+query;
@@ -622,8 +652,7 @@ final class MarketScreen {
         if(section.equals("search") && !scopedSearch() && !a.catalogAvailable() && query.trim().length()>=2)
             feed.add(insetButton("Enable full catalog with a personal key",a::editKey));
         if(section.equals("ignored")){
-            String other=section.equals("library")?"ignored":"library";
-            feed.add(insetButton(other.equals("ignored")?"View ignored games":"View library",()->go(other)));
+            feed.add(insetButton("View library",()->go("library")));
         }
         if(entries.isEmpty() && section.equals("search") && searchStatus.startsWith("Searching"))feed.add(w.loadingRows(searchStatus));
         else if(entries.isEmpty() && a.loadingFirstFeed && !section.equals("search")){
@@ -719,6 +748,7 @@ final class MarketScreen {
         paint.run();
     }
     private void wishlistOptions(Set<String> priceDrm){
+        if(a.isFinishing() || a.isDestroyed())return;
         android.app.Dialog dialog=new android.app.Dialog(a);
         LinearLayout sheet=w.column();sheet.setBackground(w.shape(PANEL,22));w.pad(sheet,16,10,12,12);
         View handle=new View(a);handle.setBackground(w.shape(MUTED,2));
@@ -746,9 +776,13 @@ final class MarketScreen {
             if(on)launchers.add("Steam store only");else launchers.remove("Steam store only");refresh.run();});
         LinearLayout actions=w.row();w.pad(actions,0,10,0,0);sheet.addView(actions);
         actions.addView(w.button("Reset",false,()->{order=defaultSort();wishlistDrm=Collections.emptySet();statusFilters.clear();reverseListOrder=false;dialog.dismiss();render(false);}),w.flex());actions.addView(apply,w.flex());
-        refresh.run();dialog.setContentView(sheet);android.view.Window window=dialog.getWindow();window.setBackgroundDrawableResource(android.R.color.transparent);
-        window.setGravity(Gravity.BOTTOM);window.setWindowAnimations(android.R.style.Animation_InputMethod);dialog.show();
-        window.setLayout(-1,Math.min(w.dp(650),(int)(a.getResources().getDisplayMetrics().heightPixels*.86)));
+        refresh.run();dialog.setContentView(sheet);android.view.Window window=dialog.getWindow();
+        if(window!=null){
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            window.setGravity(Gravity.BOTTOM);window.setWindowAnimations(android.R.style.Animation_InputMethod);
+        }
+        MarketWidgets.showDialog(a,dialog);
+        if(window!=null)window.setLayout(-1,Math.min(w.dp(650),(int)(a.getResources().getDisplayMetrics().heightPixels*.86)));
     }
     private LinearLayout listHeading(List<JSONObject> entries,Set<String> priceDrm){
         int count=entries.size();
@@ -784,6 +818,7 @@ final class MarketScreen {
         chooseOption(title,selected,new String[]{"Default","Recently updated","Price","Discount","Title"},apply);
     }
     private void chooseOption(String title,String selected,String[] choices,java.util.function.Consumer<String> apply){
+        if(a.isFinishing() || a.isDestroyed())return;
         android.app.Dialog dialog=new android.app.Dialog(a);
         LinearLayout body=w.column();body.setBackground(w.shape(PANEL,20));w.pad(body,16,14,16,16);
         addText(body,title,20,WHITE,true,0);
@@ -796,11 +831,15 @@ final class MarketScreen {
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=w.dp(6);body.addView(row,lp);
         }
         dialog.setContentView(body);android.view.Window window=dialog.getWindow();
-        window.setBackgroundDrawableResource(android.R.color.transparent);window.setGravity(Gravity.BOTTOM);
-        window.setLayout(-1,-2);dialog.show();
+        if(window!=null){
+            window.setBackgroundDrawableResource(android.R.color.transparent);window.setGravity(Gravity.BOTTOM);
+            window.setLayout(-1,-2);
+        }
+        MarketWidgets.showDialog(a,dialog);
     }
 
     private void appearancePicker(boolean themes){
+        if(a.isFinishing() || a.isDestroyed())return;
         android.content.SharedPreferences prefs=a.getSharedPreferences("appearance",0);
         android.app.Dialog dialog=new android.app.Dialog(a);
         ScrollView scroll=new ScrollView(a);
@@ -830,17 +869,27 @@ final class MarketScreen {
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=w.dp(6);body.addView(row,lp);
         }
         dialog.setContentView(scroll);android.view.Window window=dialog.getWindow();
-        window.setBackgroundDrawableResource(android.R.color.transparent);window.setGravity(Gravity.BOTTOM);
-        window.setLayout(-1,-2);dialog.show();
+        if(window!=null){
+            window.setBackgroundDrawableResource(android.R.color.transparent);window.setGravity(Gravity.BOTTOM);
+            window.setLayout(-1,-2);
+        }
+        MarketWidgets.showDialog(a,dialog);
         if(motion(a)){body.setTranslationY(w.dp(18));body.animate().translationY(0).setInterpolator(EASE).setDuration(240).start();}
     }
     private void chooseRegion(){
-        List<String> countries=new ArrayList<>(Arrays.asList(Locale.getISOCountries()));
-        countries.sort(Comparator.comparing(code->new Locale("",code).getDisplayCountry(),String.CASE_INSENSITIVE_ORDER));
-        String[] labels=new String[countries.size()];
-        for(int i=0;i<labels.length;i++)labels[i]=new Locale("",countries.get(i)).getDisplayCountry()+"  ·  "+countries.get(i);
-        new AlertDialog.Builder(a).setTitle("Pricing region").setSingleChoiceItems(labels,countries.indexOf(PricingRegion.current.country),
-                (dialog,i)->{dialog.dismiss();a.changeRegion(countries.get(i));}).setNegativeButton("Cancel",null).show();
+        if(a.isFinishing() || a.isDestroyed())return;
+        String[] iso=Locale.getISOCountries();
+        List<String[]> pairs=new ArrayList<>(iso.length);
+        for(String code:iso)pairs.add(new String[]{code,new Locale("",code).getDisplayCountry()});
+        pairs.sort((x,y)->String.CASE_INSENSITIVE_ORDER.compare(x[1],y[1]));
+        String[] labels=new String[pairs.size()];
+        int currentIndex=-1;
+        for(int i=0;i<labels.length;i++){
+            labels[i]=pairs.get(i)[1]+"  ·  "+pairs.get(i)[0];
+            if(pairs.get(i)[0].equals(PricingRegion.current.country))currentIndex=i;
+        }
+        new AlertDialog.Builder(a).setTitle("Pricing region").setSingleChoiceItems(labels,currentIndex,
+                (dialog,i)->{dialog.dismiss();a.changeRegion(pairs.get(i)[0]);}).setNegativeButton("Cancel",null).show();
     }
 
     void wishlistBell(String id){
@@ -1064,7 +1113,8 @@ final class MarketScreen {
         uniCard.addView(uniToggle,swLp);
 
         // Android notification settings button
-        boolean osEnabled=a.getSystemService(android.app.NotificationManager.class).areNotificationsEnabled();
+        android.app.NotificationManager nm=a.getSystemService(android.app.NotificationManager.class);
+        boolean osEnabled=nm==null || nm.areNotificationsEnabled();
         TextView osBtn=w.text("Android notification settings",14,WHITE,true);
         osBtn.setGravity(Gravity.CENTER);osBtn.setMinHeight(w.dp(48));w.pad(osBtn,14,10,14,10);
         w.action(osBtn,w.bordered(RAISED,osEnabled?LINE:0x88f43f5e,1,12),()->a.startActivity(
@@ -1198,7 +1248,7 @@ final class MarketScreen {
             LinearLayout.LayoutParams discLp=new LinearLayout.LayoutParams(-2,-2);discLp.setMarginStart(w.dp(8));
             row.addView(discount,discLp);
         }
-        int priceColor=amount==0?GREEN:(isLow?tierColor:(unreadEvent?LILAC:0xffcbd5e1));
+        int priceColor=amount==0?lowColor(Market.LowPeriod.ALL_TIME):(isLow?tierColor:(unreadEvent?LILAC:0xffcbd5e1));
         TextView value=w.text(price,14,priceColor,true);
         value.setPadding(w.dp(8),0,w.dp(4),0);row.addView(value);
         row.addView(new Icon(a,"next",MUTED),square(13));
@@ -1209,6 +1259,7 @@ final class MarketScreen {
     }
 
     private void showAlertDetail(JSONObject e){
+        if(a.isFinishing() || a.isDestroyed())return;
         String eventId=Market.text(e,"id");
         if(!e.optBoolean("read"))a.markEventRead(eventId);
 
@@ -1224,7 +1275,7 @@ final class MarketScreen {
         boolean storeLow=e.optBoolean("storeLow") && !"Store low".equals(lowTag);
         String whenText=MarketWidgets.ageFromEpoch(e.optLong("when"));
         Uri url=Uri.parse(Market.text(e,"url"));
-        boolean hasUrl="https".equals(url.getScheme());
+        boolean hasUrl="https".equalsIgnoreCase(url.getScheme()) && url.getHost()!=null && url.getUserInfo()==null && !MainActivity.providerPage(url);
 
         android.app.Dialog dialog=new android.app.Dialog(a);
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
@@ -1281,7 +1332,7 @@ final class MarketScreen {
             LinearLayout.LayoutParams dLp=new LinearLayout.LayoutParams(-2,-2);dLp.setMarginEnd(w.dp(10));
             priceRow.addView(disc,dLp);
         }
-        priceRow.addView(w.text(price,23,amount==0?GREEN:(isLow?tierColor:LILAC),true));
+        priceRow.addView(w.text(price,23,amount==0?lowColor(Market.LowPeriod.ALL_TIME):(isLow?tierColor:LILAC),true));
         card.addView(priceRow,prLp);
 
         // Previous price / store low context
@@ -1354,7 +1405,7 @@ final class MarketScreen {
             window.setAttributes(lp);
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         }
-        dialog.show();
+        MarketWidgets.showDialog(a,dialog);
     }
 
     private static String alertLowTag(JSONObject e){
@@ -1373,7 +1424,7 @@ final class MarketScreen {
         LinearLayout profile=panel(page);LinearLayout account=w.row();profile.addView(account);
         String connected=Market.accountName(a.data),name=a.accountPrefs().getString("nickname","");
         String display=name.isEmpty()?connected:name;
-        TextView avatar=w.text(display.substring(0,display.offsetByCodePoints(0,1)).toUpperCase(Locale.ROOT),24,INK,true);
+        TextView avatar=w.text(display.isEmpty()?"?":display.substring(0,display.offsetByCodePoints(0,1)).toUpperCase(Locale.ROOT),24,INK,true);
         avatar.setGravity(Gravity.CENTER);avatar.setBackground(w.shape(ACCENT,16));
         account.addView(avatar,square(48));LinearLayout desc=w.column();w.pad(desc,12,0,0,0);account.addView(desc,w.flex());
         addText(desc,display,21,WHITE,true,0);addText(desc,name.isEmpty()?"Connected to IsThereAnyDeal":connected,13,MUTED,false,3);
@@ -1450,6 +1501,7 @@ final class MarketScreen {
         rowRef[0]=clearRow;
         sizeRef[0]=cacheSizeView;
         a.readImageCacheSize(bytes->{
+            if(a.isFinishing() || a.isDestroyed())return;
             cacheBytes[0]=bytes;
             String formatted=MainActivity.formatBytes(bytes);
             cacheSizeView.setText(formatted);
@@ -1475,6 +1527,7 @@ final class MarketScreen {
                 .setNegativeButton("Cancel",null).setPositiveButton("Sign out",(d,i)->a.signOut()).show());
     }
     private void showClearCacheDialog(long bytes,Runnable onCleared){
+        if(a.isFinishing() || a.isDestroyed())return;
         android.app.Dialog dialog=new android.app.Dialog(a);
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
 
@@ -1531,7 +1584,7 @@ final class MarketScreen {
             window.setAttributes(lp);
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         }
-        dialog.show();
+        MarketWidgets.showDialog(a,dialog);
     }
     private TextView settingRow(LinearLayout group,String label,String value,Runnable click){
         return detailRow(group,label,value,"",WHITE,click);

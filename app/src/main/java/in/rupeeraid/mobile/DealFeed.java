@@ -39,18 +39,22 @@ final class DealFeed extends BaseAdapter {
     private final java.util.function.Predicate<JSONObject> alertEnabled;
     private final java.util.function.Predicate<JSONObject> priceLoading;
     private final Consumer<JSONObject> editAlert;
+    private final boolean compact;
+    private final int rowArtWidth,rowArtHeight;
+    private final android.content.res.ColorStateList alertRipple;
 
     DealFeed(MarketWidgets widgets,String platform,Consumer<JSONObject> open) {
         this(widgets,platform,DrmFilter.saved(widgets.context),open,g->false,g->{},g->false);
     }
     DealFeed(MarketWidgets widgets,String platform,java.util.Set<String> drm,Consumer<JSONObject> open,
-             java.util.function.Predicate<JSONObject> alertEnabled, Consumer<JSONObject> editAlert) {
-        this(widgets,platform,drm,open,alertEnabled,editAlert,g->false);
-    }
-    DealFeed(MarketWidgets widgets,String platform,java.util.Set<String> drm,Consumer<JSONObject> open,
              java.util.function.Predicate<JSONObject> alertEnabled, Consumer<JSONObject> editAlert,
              java.util.function.Predicate<JSONObject> priceLoading) {
         this.drm=drm;this.w=widgets;this.platform=platform;this.open=open;this.alertEnabled=alertEnabled;this.editAlert=editAlert;this.priceLoading=priceLoading;
+        this.compact=w.context.getSharedPreferences("appearance",0).getBoolean("compactRows",false);
+        int width=w.context.getResources().getConfiguration().screenWidthDp;
+        this.rowArtWidth=w.dp(Math.min(compact?124:158,Math.round(width*(compact?.31f:.36f))));
+        this.rowArtHeight=Math.round(rowArtWidth*215f/460f);
+        this.alertRipple=android.content.res.ColorStateList.valueOf((ACCENT&0x00ffffff)|0x33000000);
     }
     void add(View header) { items.add(header); }
     private static final int TYPE_DEAL_ROW=0,TYPE_LIBRARY_PAIR=1;
@@ -145,24 +149,19 @@ final class DealFeed extends BaseAdapter {
         final FrameLayout alert;
         final Icon bellOff,bellOn;
         final android.graphics.drawable.Drawable alertBgOff,alertBgOn;
-        final int artWidth,artHeight;
         boolean alertActive;
         JSONObject game;
         DealRow() {
             super(w.context);
             setOrientation(VERTICAL);
             LinearLayout bar=w.row();addView(bar,new LayoutParams(-1,-2));
-            boolean compact=w.context.getSharedPreferences("appearance",0).getBoolean("compactRows",false);
             w.pad(this,16,compact?2:4,16,compact?3:5);
-            w.action(bar,w.shape(PANEL,17),()->open.accept(game));
+            w.action(bar,w.shape(PANEL,17),()->{if(game!=null)open.accept(game);});
             w.pad(bar,0,0,6,0);
             bar.setClipToOutline(true);
-            int width=w.context.getResources().getConfiguration().screenWidthDp;
             art=w.artView();
-            artWidth=w.dp(Math.min(compact?124:158,Math.round(width*(compact?.31f:.36f))));
-            artHeight=Math.round(artWidth*215f/460f);
-            bar.setMinimumHeight(artHeight);
-            bar.addView(art,new LayoutParams(artWidth,LayoutParams.MATCH_PARENT));
+            bar.setMinimumHeight(rowArtHeight);
+            bar.addView(art,new LayoutParams(rowArtWidth,LayoutParams.MATCH_PARENT));
             LinearLayout info=w.column();w.pad(info,10,5,6,5);bar.addView(info,w.flex());
             title=w.text("",15,WHITE,true);w.ellipsis(title,2);info.addView(title);
             metadata=w.text("",11,MUTED,false);w.ellipsis(metadata,1);w.pad(metadata,0,4,0,0);info.addView(metadata);
@@ -178,22 +177,21 @@ final class DealFeed extends BaseAdapter {
             alert=new FrameLayout(w.context);
             bellOff=new Icon(w.context,"bell",MUTED);bellOn=new Icon(w.context,"bell-on",ACCENT);
             for(Icon icon:new Icon[]{bellOff,bellOn})alert.addView(icon,new FrameLayout.LayoutParams(w.dp(19),w.dp(19),Gravity.CENTER));
-            android.content.res.ColorStateList ripple=android.content.res.ColorStateList.valueOf((ACCENT&0x00ffffff)|0x33000000);
-            alertBgOff=new android.graphics.drawable.RippleDrawable(ripple,w.shape(PANEL,12),new ColorDrawable(0xffffffff));
-            alertBgOn=new android.graphics.drawable.RippleDrawable(ripple,w.shape(ACCENT_SURFACE,12),new ColorDrawable(0xffffffff));
-            w.action(alert,w.shape(PANEL,12),()->{if(game!=null)editAlert.accept(game);});
+            alertBgOff=new android.graphics.drawable.RippleDrawable(alertRipple,w.shape(PANEL,12),new ColorDrawable(0xffffffff));
+            alertBgOn=new android.graphics.drawable.RippleDrawable(alertRipple,w.shape(ACCENT_SURFACE,12),new ColorDrawable(0xffffffff));
+            w.action(alert,null,()->{if(game!=null)editAlert.accept(game);});
             alert.setBackground(alertBgOff);
             bar.addView(alert,new LayoutParams(w.dp(48),w.dp(48)));
-            
         }
         void bind(JSONObject value,boolean wishlist) {
             game=value;title.setText(Market.text(game,"title"));
             RowData display=rendered.get(game);
             boolean loading=priceLoading.test(game);
-            if(display==null || display.offer!=null && !Market.active(display.offer,System.currentTimeMillis()/1000)){
+            long now=System.currentTimeMillis()/1000;
+            if(display==null || (display.offer!=null && !Market.active(display.offer,now))){
                 display=new RowData(game,platform,drm);rendered.put(game,display);
             }
-            w.rowArt(art,display.art,display.fallback,artWidth,artHeight);
+            w.rowArt(art,display.art,display.fallback,rowArtWidth,rowArtHeight);
             JSONObject offer=display.offer;
             alert.setVisibility(wishlist?VISIBLE:GONE);
             if(wishlist){

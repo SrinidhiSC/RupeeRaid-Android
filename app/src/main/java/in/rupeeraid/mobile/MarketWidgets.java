@@ -56,12 +56,35 @@ final class MarketWidgets {
         return image;
     }
     final Context context;
+    private static Typeface cachedDisplay,cachedBody,cachedMono;
     private final Typeface display,body,mono;
+    private static final java.util.Map<Context,java.util.Set<android.app.Dialog>> OPEN_DIALOGS=new java.util.WeakHashMap<>();
+    static void showDialog(Context context,android.app.Dialog dialog){
+        if(context instanceof android.app.Activity){
+            android.app.Activity activity=(android.app.Activity)context;
+            if(activity.isFinishing() || activity.isDestroyed())return;
+        }
+        java.util.Set<android.app.Dialog> set=OPEN_DIALOGS.computeIfAbsent(context,k->java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+        set.add(dialog);
+        dialog.setOnDismissListener(d->set.remove(dialog));
+        dialog.show();
+    }
+    static void dismissDialogs(Context context){
+        java.util.Set<android.app.Dialog> set=OPEN_DIALOGS.remove(context);
+        if(set==null)return;
+        for(android.app.Dialog d:new java.util.ArrayList<>(set)){
+            try{if(d.isShowing())d.dismiss();}catch(IllegalArgumentException ignored){}
+        }
+    }
     MarketWidgets(Context context) {
         this.context=context;
-        display=context.getResources().getFont(R.font.space_grotesk_bold);
-        body=context.getResources().getFont(R.font.plus_jakarta_static_regular);
-        mono=context.getResources().getFont(R.font.jetbrains_mono_semibold);
+        if(cachedDisplay==null){
+            android.content.res.Resources res=context.getApplicationContext().getResources();
+            cachedDisplay=res.getFont(R.font.space_grotesk_bold);
+            cachedBody=res.getFont(R.font.plus_jakarta_static_regular);
+            cachedMono=res.getFont(R.font.jetbrains_mono_semibold);
+        }
+        display=cachedDisplay;body=cachedBody;mono=cachedMono;
     }
     static boolean motion(Context context){
         return android.animation.ValueAnimator.areAnimatorsEnabled() && !context.getSharedPreferences("appearance",0).getBoolean("reduceMotion",false);
@@ -96,10 +119,12 @@ final class MarketWidgets {
             click.run();
         });view.setFocusable(true);
         view.setOnTouchListener((v,event)->{
+            int mask=event.getActionMasked();
+            if(mask!=android.view.MotionEvent.ACTION_DOWN && mask!=android.view.MotionEvent.ACTION_UP
+                    && mask!=android.view.MotionEvent.ACTION_CANCEL)return false;
             if(!motion(context))return false;
-            float target=event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN?.965f:1f;
-            if(event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN || event.getActionMasked()==android.view.MotionEvent.ACTION_UP
-                    || event.getActionMasked()==android.view.MotionEvent.ACTION_CANCEL)v.animate().scaleX(target).scaleY(target).setInterpolator(EASE).setDuration(target==1f?180:85).start();
+            float target=mask==android.view.MotionEvent.ACTION_DOWN?.965f:1f;
+            v.animate().scaleX(target).scaleY(target).setInterpolator(EASE).setDuration(target==1f?180:85).start();
             return false;
         });
     }
@@ -157,16 +182,23 @@ final class MarketWidgets {
         if(row.getChildCount()>0)lp.setMarginStart(dp(4));
         row.addView(badge,lp);
     }
+    private static final java.util.concurrent.ExecutorService SAVE_IO=java.util.concurrent.Executors.newSingleThreadExecutor(r->{
+        Thread t=new Thread(r,"rupeeraid-image-save");t.setDaemon(true);return t;
+    });
+    private static final android.os.Handler MAIN=new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final java.util.regex.Pattern SLUG_SPLIT=java.util.regex.Pattern.compile("[^a-z0-9]+");
     void heroArt(ImageView view,String url,boolean portrait,Runnable settled) {
-        if(url.equals(view.getTag()))return;
-        view.setTag(url);
+        String safeUrl=url==null?"":url;
+        if(safeUrl.equals(view.getTag()))return;
+        view.setTag(safeUrl);
+        bindImageSave(view,safeUrl,"");
         // A landscape-only edition is letterboxed inside the portrait slot.
         view.setScaleType(portrait?ImageView.ScaleType.CENTER_CROP:ImageView.ScaleType.FIT_CENTER);
-        if(url.isEmpty()){
+        if(safeUrl.isEmpty()){
             view.setImageResource(R.drawable.art_placeholder);
             settled.run();return;
         }
-        RequestBuilder<Drawable> request=artwork(view,url).placeholder(view.getDrawable()).error(R.drawable.art_placeholder);
+        RequestBuilder<Drawable> request=artwork(view,safeUrl).placeholder(view.getDrawable()).error(R.drawable.art_placeholder);
         if(motion(context))request.transition(DrawableTransitionOptions.withCrossFade(150));else request.dontAnimate();
         (portrait?request.centerCrop():request.fitCenter()).listener(new com.bumptech.glide.request.RequestListener<Drawable>() {
             public boolean onLoadFailed(com.bumptech.glide.load.engine.GlideException error,Object model,
@@ -180,31 +212,465 @@ final class MarketWidgets {
         }).into(view);
     }
     void rowArt(ImageView view,String url,String fallback,int width,int height){
+        String safeUrl=url==null?"":url,safeFallback=fallback==null?"":fallback;
         view.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        if(url.equals(view.getTag()))return;
-        view.setTag(url);
-        RequestBuilder<Drawable> request=artwork(view,url.isEmpty()?null:url)
+        if(safeUrl.equals(view.getTag()))return;
+        view.setTag(safeUrl);
+        bindImageSave(view,safeUrl,safeFallback);
+        RequestBuilder<Drawable> request=artwork(view,safeUrl.isEmpty()?null:safeUrl)
                 .fitCenter().dontAnimate().placeholder(R.drawable.art_placeholder).error(R.drawable.art_placeholder);
         if(width>0 && height>0)request=request.override(width,height);
-        if(!fallback.isEmpty() && !url.equals(fallback)){
-            RequestBuilder<Drawable> backup=artwork(view,fallback).fitCenter().dontAnimate().error(R.drawable.art_placeholder);
+        if(!safeFallback.isEmpty() && !safeUrl.equals(safeFallback)){
+            RequestBuilder<Drawable> backup=artwork(view,safeFallback).fitCenter().dontAnimate().error(R.drawable.art_placeholder);
             if(width>0 && height>0)backup=backup.override(width,height);
             request=request.error(backup);
         }
         request.into(view);
     }
     void art(ImageView view,JSONObject game,String... sizes) {
+        view.setTag(R.id.tag_image_title,Market.text(game,"title"));
         artUrl(view,Market.art(game,sizes),Market.art(game,"banner300","banner145"));
     }
     void artUrl(ImageView view,String url,String fallback) {
-        if(url.equals(view.getTag()))return;
-        view.setTag(url);
-        RequestBuilder<Drawable> request=artwork(view,url.isEmpty()?null:url).centerCrop().dontAnimate()
+        String safeUrl=url==null?"":url,safeFallback=fallback==null?"":fallback;
+        if(safeUrl.equals(view.getTag()))return;
+        view.setTag(safeUrl);
+        bindImageSave(view,safeUrl,safeFallback);
+        RequestBuilder<Drawable> request=artwork(view,safeUrl.isEmpty()?null:safeUrl).centerCrop().dontAnimate()
                 .placeholder(R.drawable.art_placeholder).fallback(R.drawable.art_placeholder).error(R.drawable.art_placeholder);
-        if(!url.isEmpty() && !fallback.isEmpty() && !fallback.equals(url)){
-            request=request.error(artwork(view,fallback).centerCrop().dontAnimate().error(R.drawable.art_placeholder));
+        if(!safeUrl.isEmpty() && !safeFallback.isEmpty() && !safeFallback.equals(safeUrl)){
+            request=request.error(artwork(view,safeFallback).centerCrop().dontAnimate().error(R.drawable.art_placeholder));
         }
         request.into(view);
+    }
+    private static boolean validHttpsImageUrl(String raw){
+        if(raw==null || raw.isEmpty())return false;
+        android.net.Uri uri=android.net.Uri.parse(raw);
+        return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost()!=null && uri.getUserInfo()==null;
+    }
+    private static View findClickableParent(View view){
+        android.view.ViewParent parent=view.getParent();
+        while(parent instanceof View){
+            View v=(View)parent;
+            if(v.isClickable())return v;
+            parent=v.getParent();
+        }
+        return null;
+    }
+    private void bindImageSave(ImageView view,String url,String fallback){
+        String primary=validHttpsImageUrl(url)?url:(validHttpsImageUrl(fallback)?fallback:"");
+        if(primary.isEmpty()){
+            view.setOnLongClickListener(null);
+            view.setOnTouchListener(null);
+            view.setLongClickable(false);
+            view.setClickable(false);
+            return;
+        }
+        String backup=(!primary.equals(fallback) && validHttpsImageUrl(fallback))?fallback:"";
+        final boolean[] longPressed={false};
+        final View[] pressedParent={null};
+        final float[] down={0,0};
+        final int slop=android.view.ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
+        view.setClickable(false);
+        view.setOnLongClickListener(v->{
+            longPressed[0]=true;
+            if(pressedParent[0]!=null){pressedParent[0].setPressed(false);pressedParent[0]=null;}
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            Object titleTag=v.getTag(R.id.tag_image_title);
+            showSaveImageDialog(v.getContext(),primary,backup,titleTag instanceof String?(String)titleTag:"");
+            return true;
+        });
+        view.setOnTouchListener((v,event)->{
+            int mask=event.getActionMasked();
+            if(mask==android.view.MotionEvent.ACTION_DOWN){
+                longPressed[0]=false;
+                down[0]=event.getX();down[1]=event.getY();
+                View p=findClickableParent(v);
+                pressedParent[0]=p;
+                if(p!=null)p.setPressed(true);
+            }else if(mask==android.view.MotionEvent.ACTION_MOVE){
+                if(pressedParent[0]!=null && (Math.abs(event.getX()-down[0])>slop || Math.abs(event.getY()-down[1])>slop)){
+                    pressedParent[0].setPressed(false);pressedParent[0]=null;
+                }
+            }else if(mask==android.view.MotionEvent.ACTION_CANCEL){
+                if(pressedParent[0]!=null){pressedParent[0].setPressed(false);pressedParent[0]=null;}
+            }else if(mask==android.view.MotionEvent.ACTION_UP){
+                View p=pressedParent[0];pressedParent[0]=null;
+                if(p!=null){
+                    p.setPressed(false);
+                    float x=event.getX(),y=event.getY();
+                    boolean inside=x>=0 && y>=0 && x<=v.getWidth() && y<=v.getHeight();
+                    if(!longPressed[0] && inside)p.performClick();
+                }
+            }
+            return false;
+        });
+    }
+    private static void showSaveImageDialog(Context ctx,String url,String fallback,String title){
+        if(!(ctx instanceof android.app.Activity))return;
+        android.app.Activity activity=(android.app.Activity)ctx;
+        if(activity.isFinishing() || activity.isDestroyed())return;
+        MarketWidgets w=new MarketWidgets(ctx);
+        android.app.Dialog dialog=new android.app.Dialog(ctx);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout card=w.column();
+        card.setBackground(w.bordered(PANEL,LINE,1,20));
+        w.pad(card,18,16,18,16);
+
+        LinearLayout head=w.row();head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(w.text("Save image?",18,WHITE,true),w.flex());
+        FrameLayout close=w.iconButton("close","Close",dialog::dismiss);
+        head.addView(close,new LinearLayout.LayoutParams(w.dp(34),w.dp(34)));
+        card.addView(head);
+
+        LinearLayout info=w.row();info.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams infoLp=new LinearLayout.LayoutParams(-1,-2);
+        infoLp.topMargin=w.dp(12);infoLp.bottomMargin=w.dp(16);
+        card.addView(info,infoLp);
+
+        FrameLayout thumbBox=new FrameLayout(ctx);
+        thumbBox.setBackground(w.bordered(RAISED,LINE,1,12));
+        thumbBox.setClipToOutline(true);
+        ImageView preview=new ImageView(ctx);
+        preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        preview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        thumbBox.addView(preview,new FrameLayout.LayoutParams(-1,-1));
+        w.action(thumbBox,w.bordered(RAISED,LINE,1,12),()->{
+            dialog.dismiss();
+            showImageViewer(ctx,url,fallback,title);
+        });
+        thumbBox.setContentDescription("Zoom image");
+        info.addView(thumbBox,new LinearLayout.LayoutParams(w.dp(72),w.dp(72)));
+        RequestBuilder<Drawable> previewReq=Glide.with(preview).load(url).fitCenter()
+                .placeholder(R.drawable.art_placeholder).error(R.drawable.art_placeholder);
+        if(!fallback.isEmpty())previewReq=previewReq.error(Glide.with(preview).load(fallback).fitCenter().error(R.drawable.art_placeholder));
+        previewReq.into(preview);
+
+        LinearLayout copy=w.column();copy.setPadding(w.dp(12),0,0,0);
+        if(title!=null && !title.isEmpty()){
+            TextView titleTv=w.text(title,14,WHITE,true);w.ellipsis(titleTv,2);
+            copy.addView(titleTv);
+        }
+        String host=android.net.Uri.parse(url).getHost();
+        String note=(host==null || host.isEmpty()?"":"From "+host+"\n")+"Saves to Pictures/RupeeRaid";
+        TextView noteTv=w.text(note,12,MUTED,false);
+        noteTv.setPadding(0,w.dp(title!=null && !title.isEmpty()?4:0),0,0);
+        noteTv.setLineSpacing(w.dp(1.5f),1.05f);
+        copy.addView(noteTv);
+        info.addView(copy,w.flex());
+
+        LinearLayout actions=w.row();actions.setGravity(Gravity.CENTER_VERTICAL);
+        TextView zoomBtn=w.text("Zoom",14,LILAC,true);
+        zoomBtn.setGravity(Gravity.CENTER);zoomBtn.setMinHeight(w.dp(40));w.pad(zoomBtn,10,8,10,8);
+        w.action(zoomBtn,w.bordered(android.graphics.Color.TRANSPARENT,android.graphics.Color.TRANSPARENT,0,10),()->{
+            dialog.dismiss();
+            showImageViewer(ctx,url,fallback,title);
+        });
+        actions.addView(zoomBtn);
+        actions.addView(new View(ctx),new LinearLayout.LayoutParams(0,0,1));
+
+        TextView cancel=w.text("Cancel",14,MUTED,true);
+        cancel.setGravity(Gravity.CENTER);cancel.setMinHeight(w.dp(40));w.pad(cancel,14,8,14,8);
+        w.action(cancel,w.bordered(android.graphics.Color.TRANSPARENT,android.graphics.Color.TRANSPARENT,0,10),dialog::dismiss);
+        actions.addView(cancel);
+
+        TextView save=w.text("Save image",14,INK,true);
+        save.setGravity(Gravity.CENTER);save.setMinHeight(w.dp(40));w.pad(save,18,9,18,9);
+        GradientDrawable saveBg=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,new int[]{ACCENT,SECONDARY});
+        saveBg.setCornerRadius(w.dp(12));
+        LinearLayout.LayoutParams saveLp=new LinearLayout.LayoutParams(-2,-2);saveLp.setMarginStart(w.dp(8));
+        Context appCtx=ctx.getApplicationContext();
+        w.action(save,saveBg,()->{
+            dialog.dismiss();
+            saveImageAsync(appCtx,url,fallback,title);
+        });
+        actions.addView(save,saveLp);
+        card.addView(actions);
+
+        dialog.setContentView(card);
+        android.view.Window window=dialog.getWindow();
+        if(window!=null){
+            window.setBackgroundDrawable(new ColorDrawable(android.graphics.Color.TRANSPARENT));
+            int screenW=ctx.getResources().getDisplayMetrics().widthPixels;
+            int maxW=Math.min(screenW-w.dp(32),w.dp(420));
+            window.setLayout(maxW,android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            android.view.WindowManager.LayoutParams lp=window.getAttributes();
+            lp.dimAmount=0.72f;
+            window.setAttributes(lp);
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+        showDialog(ctx,dialog);
+    }
+    static void showImageViewer(Context ctx,String url,String fallback,String title){
+        if(!(ctx instanceof android.app.Activity))return;
+        android.app.Activity activity=(android.app.Activity)ctx;
+        if(activity.isFinishing() || activity.isDestroyed())return;
+        String safeUrl=url==null?"":url,safeFallback=fallback==null?"":fallback;
+        String primary=validHttpsImageUrl(safeUrl)?safeUrl:(validHttpsImageUrl(safeFallback)?safeFallback:"");
+        if(primary.isEmpty())return;
+        String backup=(!primary.equals(safeFallback) && validHttpsImageUrl(safeFallback))?safeFallback:"";
+
+        MarketWidgets w=new MarketWidgets(ctx);
+        android.app.Dialog dialog=new android.app.Dialog(ctx,android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        FrameLayout root=new FrameLayout(ctx);
+        root.setBackgroundColor(0xF508090C);
+
+        ZoomImageView image=new ZoomImageView(ctx);
+        image.setContentDescription(title==null || title.isEmpty()?"Zoomable image":title+" image");
+        root.addView(image,new FrameLayout.LayoutParams(-1,-1));
+        RequestBuilder<Drawable> req=w.artwork(image,primary).fitCenter()
+                .placeholder(R.drawable.art_placeholder).error(R.drawable.art_placeholder);
+        if(!backup.isEmpty())req=req.error(w.artwork(image,backup).fitCenter().error(R.drawable.art_placeholder));
+        req.into(image);
+
+        FrameLayout overlay=new FrameLayout(ctx);
+        overlay.setOnApplyWindowInsetsListener((v,insets)->{
+            v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+        root.addView(overlay,new FrameLayout.LayoutParams(-1,-1));
+
+        // Top-right controls: Download + Close
+        LinearLayout topRight=w.row();
+        Context appCtx=ctx.getApplicationContext();
+        FrameLayout downloadBtn=new FrameLayout(ctx);
+        downloadBtn.addView(new Icon(ctx,"download",WHITE),new FrameLayout.LayoutParams(w.dp(22),w.dp(22),Gravity.CENTER));
+        downloadBtn.setContentDescription("Download image");
+        w.action(downloadBtn,w.bordered(0xCC12141A,LINE,1,22),()->saveImageAsync(appCtx,primary,backup,title));
+        topRight.addView(downloadBtn,new LinearLayout.LayoutParams(w.dp(44),w.dp(44)));
+
+        FrameLayout closeBtn=new FrameLayout(ctx);
+        closeBtn.addView(new Icon(ctx,"close",WHITE),new FrameLayout.LayoutParams(w.dp(22),w.dp(22),Gravity.CENTER));
+        closeBtn.setContentDescription("Close");
+        w.action(closeBtn,w.bordered(0xCC12141A,LINE,1,22),dialog::dismiss);
+        LinearLayout.LayoutParams closeLp=new LinearLayout.LayoutParams(w.dp(44),w.dp(44));
+        closeLp.setMarginStart(w.dp(10));
+        topRight.addView(closeBtn,closeLp);
+
+        FrameLayout.LayoutParams trLp=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.END);
+        trLp.setMargins(w.dp(14),w.dp(14),w.dp(14),w.dp(14));
+        overlay.addView(topRight,trLp);
+
+        if(title!=null && !title.isEmpty()){
+            TextView caption=w.text(title,13,WHITE,true);
+            w.ellipsis(caption,1);
+            w.pad(caption,12,7,12,7);
+            caption.setBackground(w.bordered(0xB308090C,LINE,1,12));
+            FrameLayout.LayoutParams capLp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.START);
+            capLp.setMargins(w.dp(16),w.dp(16),w.dp(16),w.dp(18));
+            overlay.addView(caption,capLp);
+        }
+
+        dialog.setContentView(root);
+        android.view.Window window=dialog.getWindow();
+        if(window!=null){
+            window.setBackgroundDrawable(new ColorDrawable(0xF508090C));
+            window.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT,android.view.ViewGroup.LayoutParams.MATCH_PARENT);
+            window.setStatusBarColor(0xFF08090C);
+            window.setNavigationBarColor(0xFF08090C);
+        }
+        showDialog(ctx,dialog);
+        overlay.requestApplyInsets();
+    }
+    private static final class ZoomImageView extends ImageView {
+        private static final float MIN_ZOOM=1f,MAX_ZOOM=4f,DOUBLE_TAP_ZOOM=2.5f;
+        private final android.graphics.Matrix matrix=new android.graphics.Matrix();
+        private final float[] values=new float[9];
+        private final android.view.ScaleGestureDetector scaleDetector;
+        private final android.view.GestureDetector gestureDetector;
+        private float zoom=1f;
+        private int lastDw,lastDh;
+        ZoomImageView(Context context){
+            super(context);
+            setScaleType(ScaleType.MATRIX);
+            scaleDetector=new android.view.ScaleGestureDetector(context,new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener(){
+                @Override public boolean onScale(android.view.ScaleGestureDetector detector){
+                    scaleBy(detector.getScaleFactor(),detector.getFocusX(),detector.getFocusY());
+                    return true;
+                }
+            });
+            gestureDetector=new android.view.GestureDetector(context,new android.view.GestureDetector.SimpleOnGestureListener(){
+                @Override public boolean onDown(android.view.MotionEvent e){return true;}
+                @Override public boolean onDoubleTap(android.view.MotionEvent e){
+                    if(zoom>1.05f)fitToCenter();
+                    else scaleBy(DOUBLE_TAP_ZOOM/zoom,e.getX(),e.getY());
+                    return true;
+                }
+                @Override public boolean onScroll(android.view.MotionEvent e1,android.view.MotionEvent e2,float dx,float dy){
+                    if(zoom<=1.01f)return false;
+                    matrix.postTranslate(-dx,-dy);
+                    clampTranslation();
+                    return true;
+                }
+            });
+        }
+        @Override public void setImageDrawable(Drawable drawable){
+            super.setImageDrawable(drawable);
+            int dw=drawable==null?0:drawable.getIntrinsicWidth();
+            int dh=drawable==null?0:drawable.getIntrinsicHeight();
+            if(dw!=lastDw || dh!=lastDh){lastDw=dw;lastDh=dh;fitToCenter();}
+        }
+        @Override protected void onSizeChanged(int w,int h,int oldw,int oldh){
+            super.onSizeChanged(w,h,oldw,oldh);
+            fitToCenter();
+        }
+        private void fitToCenter(){
+            Drawable d=getDrawable();
+            int vw=getWidth(),vh=getHeight();
+            if(d==null || vw<=0 || vh<=0)return;
+            int dw=d.getIntrinsicWidth(),dh=d.getIntrinsicHeight();
+            if(dw<=0 || dh<=0)return;
+            float baseScale=Math.min((float)vw/dw,(float)vh/dh);
+            zoom=1f;
+            matrix.reset();
+            matrix.postScale(baseScale,baseScale);
+            matrix.postTranslate((vw-dw*baseScale)/2f,(vh-dh*baseScale)/2f);
+            setImageMatrix(matrix);
+        }
+        private void scaleBy(float factor,float focusX,float focusY){
+            Drawable d=getDrawable();
+            if(d==null || d.getIntrinsicWidth()<=0 || d.getIntrinsicHeight()<=0)return;
+            float next=Math.max(MIN_ZOOM,Math.min(MAX_ZOOM,zoom*factor));
+            float applied=next/zoom;
+            zoom=next;
+            matrix.postScale(applied,applied,focusX,focusY);
+            clampTranslation();
+        }
+        private void clampTranslation(){
+            Drawable d=getDrawable();
+            int vw=getWidth(),vh=getHeight();
+            if(d==null || vw<=0 || vh<=0)return;
+            matrix.getValues(values);
+            float curScale=values[android.graphics.Matrix.MSCALE_X];
+            float contentW=d.getIntrinsicWidth()*curScale;
+            float contentH=d.getIntrinsicHeight()*curScale;
+            float tx=values[android.graphics.Matrix.MTRANS_X];
+            float ty=values[android.graphics.Matrix.MTRANS_Y];
+            float clampedX=contentW<=vw?(vw-contentW)/2f:Math.max(vw-contentW,Math.min(0f,tx));
+            float clampedY=contentH<=vh?(vh-contentH)/2f:Math.max(vh-contentH,Math.min(0f,ty));
+            matrix.postTranslate(clampedX-tx,clampedY-ty);
+            setImageMatrix(matrix);
+        }
+        @Override public boolean onTouchEvent(android.view.MotionEvent event){
+            scaleDetector.onTouchEvent(event);
+            if(!scaleDetector.isInProgress())gestureDetector.onTouchEvent(event);
+            return true;
+        }
+    }
+    private static void saveImageAsync(Context appCtx,String url,String fallback,String title){
+        SAVE_IO.execute(()->{
+            com.bumptech.glide.request.FutureTarget<java.io.File> future=null;
+            try{
+                String usedUrl=url;
+                java.io.File cached;
+                try{
+                    future=Glide.with(appCtx).downloadOnly().load(url).submit();
+                    cached=future.get();
+                }catch(Exception primaryError){
+                    if(future!=null){Glide.with(appCtx).clear(future);future=null;}
+                    if(fallback.isEmpty())throw primaryError;
+                    usedUrl=fallback;
+                    future=Glide.with(appCtx).downloadOnly().load(fallback).submit();
+                    cached=future.get();
+                }
+                String[] format=detectImageFormat(cached,usedUrl);
+                String fileName=imageFileName(title,usedUrl,format[1]);
+                String savedMessage=writeImageFile(appCtx,cached,fileName,format[0]);
+                MAIN.post(()->Toast.makeText(appCtx,savedMessage,Toast.LENGTH_SHORT).show());
+            }catch(Exception ex){
+                MAIN.post(()->Toast.makeText(appCtx,"Couldn’t save image.",Toast.LENGTH_SHORT).show());
+            }finally{
+                if(future!=null)Glide.with(appCtx).clear(future);
+            }
+        });
+    }
+    private static String[] detectImageFormat(java.io.File file,String url) throws java.io.IOException {
+        byte[] head=new byte[12];
+        int n;
+        try(java.io.FileInputStream in=new java.io.FileInputStream(file)){n=in.read(head);}
+        if(n>=3 && (head[0]&0xff)==0xff && (head[1]&0xff)==0xd8 && (head[2]&0xff)==0xff)
+            return new String[]{"image/jpeg",".jpg"};
+        if(n>=8 && (head[0]&0xff)==0x89 && head[1]=='P' && head[2]=='N' && head[3]=='G'
+                && head[4]==0x0d && head[5]==0x0a && head[6]==0x1a && head[7]==0x0a)
+            return new String[]{"image/png",".png"};
+        if(n>=4 && head[0]=='G' && head[1]=='I' && head[2]=='F' && head[3]=='8')
+            return new String[]{"image/gif",".gif"};
+        if(n>=12 && head[0]=='R' && head[1]=='I' && head[2]=='F' && head[3]=='F'
+                && head[8]=='W' && head[9]=='E' && head[10]=='B' && head[11]=='P')
+            return new String[]{"image/webp",".webp"};
+        String path=android.net.Uri.parse(url).getPath();
+        String lower=path==null?"":path.toLowerCase(Locale.ROOT);
+        if(lower.endsWith(".png"))return new String[]{"image/png",".png"};
+        if(lower.endsWith(".webp"))return new String[]{"image/webp",".webp"};
+        if(lower.endsWith(".gif"))return new String[]{"image/gif",".gif"};
+        return new String[]{"image/jpeg",".jpg"};
+    }
+    private static String imageFileName(String title,String url,String ext){
+        String hash;
+        try{
+            byte[] digest=java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(url.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            hash=String.format(Locale.ROOT,"%02x%02x%02x%02x",digest[0],digest[1],digest[2],digest[3]);
+        }catch(java.security.NoSuchAlgorithmException impossible){
+            hash=Integer.toHexString(url.hashCode());
+        }
+        String slug=title==null?"":SLUG_SPLIT.matcher(title.toLowerCase(Locale.ROOT)).replaceAll("-");
+        slug=slug.replaceAll("^-+|-+$","");
+        if(slug.length()>48)slug=slug.substring(0,48).replaceAll("-+$","");
+        return slug.isEmpty()?"rupeeraid-"+hash+ext:"rupeeraid-"+slug+"-"+hash+ext;
+    }
+    private static void copyStream(java.io.InputStream in,java.io.OutputStream out) throws java.io.IOException {
+        byte[] buf=new byte[8192];int len;
+        while((len=in.read(buf))!=-1)out.write(buf,0,len);
+    }
+    private static String writeImageFile(Context appCtx,java.io.File src,String fileName,String mime) throws java.io.IOException {
+        if(android.os.Build.VERSION.SDK_INT>=29){
+            android.content.ContentResolver resolver=appCtx.getContentResolver();
+            android.content.ContentValues values=new android.content.ContentValues();
+            values.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,fileName);
+            values.put(android.provider.MediaStore.Images.Media.MIME_TYPE,mime);
+            values.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,android.os.Environment.DIRECTORY_PICTURES+"/RupeeRaid");
+            values.put(android.provider.MediaStore.Images.Media.IS_PENDING,1);
+            android.net.Uri target=resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values);
+            if(target==null)throw new java.io.IOException("MediaStore insert failed");
+            boolean ok=false;
+            try{
+                try(java.io.InputStream in=new java.io.FileInputStream(src);
+                    java.io.OutputStream out=resolver.openOutputStream(target)){
+                    if(out==null)throw new java.io.IOException("Output stream unavailable");
+                    copyStream(in,out);
+                }
+                values.clear();
+                values.put(android.provider.MediaStore.Images.Media.IS_PENDING,0);
+                resolver.update(target,values,null,null);
+                ok=true;
+            }finally{
+                if(!ok)resolver.delete(target,null,null);
+            }
+            return "Saved to Pictures/RupeeRaid";
+        }
+        boolean granted=appCtx.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                ==android.content.pm.PackageManager.PERMISSION_GRANTED;
+        java.io.File base=granted
+                ?android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_PICTURES)
+                :appCtx.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES);
+        if(base==null)throw new java.io.IOException("Storage unavailable");
+        java.io.File dir=new java.io.File(base,"RupeeRaid");
+        if(!dir.exists() && !dir.mkdirs())throw new java.io.IOException("Cannot create folder");
+        java.io.File dest=new java.io.File(dir,fileName);
+        try(java.io.InputStream in=new java.io.FileInputStream(src);
+            java.io.OutputStream out=new java.io.FileOutputStream(dest)){
+            copyStream(in,out);
+        }
+        if(granted){
+            android.media.MediaScannerConnection.scanFile(appCtx,new String[]{dest.getAbsolutePath()},new String[]{mime},null);
+            return "Saved to Pictures/RupeeRaid";
+        }
+        return "Saved to app Pictures/RupeeRaid";
     }
     private static final class CachedMoneyFormat {
         final String country,currency;
@@ -290,11 +756,12 @@ final class MarketWidgets {
             c.drawRoundRect(82*d,19*d,Math.max(83*d,width*.78f),30*d,4*d,4*d,paint);
             c.drawRoundRect(82*d,40*d,Math.max(83*d,width*.57f),48*d,4*d,4*d,paint);
             }
-            if(animate && isShown() && getWindowVisibility()==VISIBLE)postInvalidateOnAnimation();
+            if(animate && isAttachedToWindow() && isShown() && getWindowVisibility()==VISIBLE)postInvalidateOnAnimation();
         }
     }
 
     static final class Icon extends View {
+        private static final java.util.Map<String,Path> PATH_CACHE=new java.util.HashMap<>();
         private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path;
         Icon(Context c,String name,int color) {
@@ -330,13 +797,20 @@ final class MarketWidgets {
                 case "refresh": d="M20 9a8 8 0 1 0 .3 6 M20 3v6h-6";break;
                 case "check": d="M5 12.5l4.5 4.5L19 7";break;
                 case "external": d="M7 17L17 7 M8 7h9v9";break;
+                case "download": d="M12 3v12 M7 10l5 5 5-5 M5 19h14";break;
                 case "clock": d="M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0z M12 7v5l3.5 2";break;
                 case "tag": d="M3 5a2 2 0 0 1 2-2h6l9 9-7 7-9-9V5z M8 8h.01";break;
                 default: d="M4 12h16";
             }
-            path=PathParser.createPathFromPathData(d);
             boolean filled=name.endsWith("-on");
-            if(filled)path.setFillType(Path.FillType.EVEN_ODD);
+            String key=filled?d+":f":d;
+            Path cached=PATH_CACHE.get(key);
+            if(cached==null){
+                cached=PathParser.createPathFromPathData(d);
+                if(filled)cached.setFillType(Path.FillType.EVEN_ODD);
+                PATH_CACHE.put(key,cached);
+            }
+            path=cached;
             paint.setStyle(filled?Paint.Style.FILL:Paint.Style.STROKE);paint.setStrokeWidth(1.8f);paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);paint.setColor(color);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         }

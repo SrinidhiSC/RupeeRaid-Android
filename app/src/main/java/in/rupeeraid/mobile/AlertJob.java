@@ -134,7 +134,7 @@ public final class AlertJob extends JobService {
         android.graphics.Canvas canvas=new android.graphics.Canvas(badge);
         canvas.drawColor(android.graphics.Color.BLACK);
         android.graphics.drawable.Drawable mark=c.getDrawable(R.drawable.logo_amoled_pitch);
-        mark.setBounds(8,8,120,120);mark.draw(canvas);
+        if(mark!=null){mark.setBounds(8,8,120,120);mark.draw(canvas);}
         if(bestRank>0){
             android.graphics.Paint dot=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
             dot.setColor(android.graphics.Color.BLACK);
@@ -157,7 +157,8 @@ public final class AlertJob extends JobService {
             try{
                 Vault vault=new Vault(this);PriceAlerts alerts=new PriceAlerts(vault);
                 if(run!=generation || vault.read("oauth").isEmpty() || !alerts.monitoring()){if(run==generation)jobFinished(params,false);return;}
-                String client=getSharedPreferences("MainActivity",MODE_PRIVATE).getString("clientId",BuildConfig.ITAD_CLIENT_ID);
+                String client=getSharedPreferences("MainActivity",MODE_PRIVATE).getString("clientId","").trim();
+                if(client.isEmpty())client=BuildConfig.ITAD_CLIENT_ID;
                 MobileApi api=new MobileApi(vault,client,MobileApi::send);
                 try{JSONObject prices=api.monitoredPrices(alerts);if(run!=generation)return;
                     alerts.observe(prices,System.currentTimeMillis()/1000);deliver(this,alerts);

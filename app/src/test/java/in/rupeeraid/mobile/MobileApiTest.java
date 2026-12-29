@@ -344,4 +344,230 @@ public class MobileApiTest {
         assertEquals(429,assertThrows(MobileApi.Failure.class,()->api.search("fallout")).status);
         assertEquals(2,requested.size());api.search("portal");assertEquals(2,requested.size());
     }
+    @Test public void oauthScopePreservedWhenTokenResponseReturnsEmptyOrBlankOrArrayScope() throws Exception {
+        Memory store=new Memory();
+        String[] serverScope={""};
+        MobileApi api=new MobileApi(store,"client",(url,m,h,k,f,b)->{
+            if(url.endsWith("/oauth/token/")){
+                Object sc=serverScope[0].equals("ARRAY")?new JSONArray(Arrays.asList("user_info","wait_write","coll_write")):serverScope[0];
+                return new JSONObject().put("token_type","Bearer").put("access_token","tok")
+                    .put("refresh_token","rt").put("expires_in",3600).put("scope",sc);
+            }
+            return new JSONObject();
+        });
+        api.login("code","verifier",MobileApi.SCOPE);
+        assertTrue(api.permits("coll_write"));
+        assertTrue(api.permits("ignored_write"));
+        assertTrue(api.permits("wait_write"));
+        // Force refresh with whitespace-only scope in response
+        JSONObject saved=new JSONObject(store.read("oauth")).put("expires",0);
+        store.write("oauth",saved.toString());
+        serverScope[0]="   ";
+        api.changeList("library",ID,true);
+        assertTrue(api.permits("coll_write"));
+        assertEquals(MobileApi.SCOPE,new JSONObject(store.read("oauth")).getString("scope"));
+        // Array scope should also parse cleanly
+        store.write("oauth",new JSONObject(store.read("oauth")).put("expires",0).toString());
+        serverScope[0]="ARRAY";
+        api.changeWaitlist(ID,true);
+        assertTrue(api.permits("coll_write"));
+        assertFalse(api.permits("ignored_write"));
+        // Even if stored scope was wiped empty externally, permits() falls back to OLD_SCOPE
+        store.write("oauth",new JSONObject(store.read("oauth")).put("scope","").toString());
+        assertTrue(api.permits("wait_write"));
+        assertFalse(api.permits("coll_write"));
+        assertEquals(MobileApi.OLD_SCOPE+" notes_read notes_write",api.requestedScopes("notes_read notes_write"));
+    }
+    @Test public void oauthNonPositiveExpiresInDoesNotCauseRefreshStorm() throws Exception {
+        Memory store=new Memory();
+        int[] tokenCalls={0};
+        MobileApi api=new MobileApi(store,"client",(url,m,h,k,f,b)->{
+            if(url.endsWith("/oauth/token/")){
+                tokenCalls[0]++;
+                return new JSONObject().put("token_type","Bearer").put("access_token","tok-"+tokenCalls[0])
+                    .put("refresh_token","rt").put("expires_in",0);
+            }
+            return new JSONObject().put("list",new JSONArray().put(game().put("deal",offer("Steam","INR"))));
+        });
+        api.login("code","verifier");
+        api.resolveRegion("IN");
+        api.resolveRegion("IN");
+        assertEquals(1,tokenCalls[0]);
+        assertTrue(new JSONObject(store.read("oauth")).getLong("expires_in")>0);
+    }
+    @Test public void sameAccountReauthKeepsRefreshTokenAndEmptyPreviousDoesNotConflict() throws Exception {
+        java.util.function.Function<String,String> jwt=id->"e30."+Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(("{\"sub\":\""+id+"\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8))+".sig";
+        Memory store=new Memory();
+        store.write("oauth",new JSONObject().put("access_token","").put("scope","").toString());
+        boolean[] includeRefresh={true};
+        MobileApi api=new MobileApi(store,"client",(url,m,h,k,f,b)->{
+            JSONObject resp=new JSONObject().put("token_type","Bearer").put("access_token",jwt.apply("u1"))
+                .put("expires_in",3600);
+            if(includeRefresh[0])resp.put("refresh_token","keep-me");
+            return resp;
+        });
+        api.login("c1","v1",MobileApi.OLD_SCOPE);
+        includeRefresh[0]=false;
+        api.login("c2","v2",MobileApi.SCOPE);
+        JSONObject saved=new JSONObject(store.read("oauth"));
+        assertEquals("keep-me",saved.getString("refresh_token"));
+        assertTrue(api.permits("coll_write"));
+    }
+    @Test public void oauthTokenErrorMapsTransientFailuresWithoutForcingReauth() {
+        assertEquals(503,MobileApi.tokenError(400,null,"{\"error\":\"temporarily_unavailable\"}").status);
+        assertEquals(503,MobileApi.tokenError(400,null,"{\"error\":\"server_error\"}").status);
+        MobileApi.Failure slow=MobileApi.tokenError(400," 45 ","{\"error\":\"slow_down\"}");
+        assertEquals(429,slow.status);
+        assertEquals(45,slow.retry);
+        assertEquals(401,MobileApi.tokenError(400,null,"{\"error\":\"invalid_grant\"}").status);
+        assertEquals(401,MobileApi.tokenError(400,null,"not-json").status);
+        assertEquals(65,MobileApi.retry(" 65 "));
+    }
+    @Test public void emptyClientIdAndProactiveSkewWindowWorkCleanly() throws Exception {
+        Memory store=new Memory();
+        MobileApi missing=new MobileApi(store,"  ",(url,m,h,k,f,b)->{fail("Must not hit network");return null;});
+        assertEquals(400,assertThrows(MobileApi.Failure.class,()->missing.login("c","v")).status);
+
+        long now=System.currentTimeMillis()/1000;
+        int[] refreshes={0};
+        MobileApi api=new MobileApi(store,"client",(url,m,h,k,f,b)->{
+            if(url.endsWith("/oauth/token/")){
+                refreshes[0]++;
+                return new JSONObject().put("token_type","Bearer").put("access_token","fresh")
+                    .put("refresh_token","rt").put("expires_in",3600);
+            }
+            return new JSONObject().put("list",new JSONArray().put(game().put("deal",offer("Steam","INR"))));
+        });
+        // Token within 60s skew window for a 3600s token should proactively refresh
+        store.write("oauth",new JSONObject().put("access_token","dying").put("refresh_token","rt")
+            .put("expires_in",3600).put("expires",now+30).toString());
+        api.resolveRegion("IN");
+        assertEquals(1,refreshes[0]);
+        // Very short-lived token (30s TTL with 25s left) should NOT spuriously refresh
+        store.write("oauth",new JSONObject().put("access_token","short").put("refresh_token","rt")
+            .put("expires_in",30).put("expires",now+25).toString());
+        api.resolveRegion("IN");
+        assertEquals(1,refreshes[0]);
+    }
+    @Test public void quotesReadOnceAndGameCatalogRecoversFromCorruptCache() throws Exception {
+        int[] reads={0};
+        Memory store=new Memory(){
+            @Override public String read(String name){if("quotes".equals(name))reads[0]++;return super.read(name);}
+        };
+        store.write("personalKey","key");
+        store.write("guide-"+ID+"-about","{not-json");
+        MobileApi api=new MobileApi(store,"client",(url,m,h,k,f,b)->{
+            if(url.contains("/info/"))return new JSONObject().put("releaseDate","2025-01-01");
+            return new JSONArray().put(new JSONObject().put("id",ID).put("deals",new JSONArray().put(offer("Steam","INR"))));
+        });
+        api.detailPrices(game());
+        assertEquals(2,reads[0]); // 1 initial check + 1 write-merge inside QUOTES_LOCK
+        JSONObject about=new GameCatalog(api,store).load(game(),"about");
+        assertEquals("2025-01-01",about.getJSONObject("data").getString("releaseDate"));
+    }
+    @Test public void discoveryCacheReusedAfterListToggleAndRemovePrunesListPriceCache() throws Exception {
+        Memory store=new Memory();
+        long future=System.currentTimeMillis()/1000+3600;
+        store.write("oauth",new JSONObject().put("access_token","tok").put("expires",future).put("scope",MobileApi.SCOPE).toString());
+        List<String> calls=new ArrayList<>();
+        String secondId="018d937f-012f-73b8-ab2c-898516969e6b";
+        MobileApi api=new MobileApi(store,"client",(url,m,h,k,f,b)->{
+            calls.add(m+" "+url);
+            if(url.endsWith("/user/info/v2"))return new JSONObject().put("username","Owner");
+            if(url.endsWith("/waitlist/games/v1"))return m.equals("GET")?new JSONArray().put(game()):new JSONObject();
+            if(url.endsWith("/collection/games/v1"))return m.equals("GET")
+                    ?new JSONArray().put(game()).put(game().put("id",secondId)):new JSONObject();
+            if(url.endsWith("/ignored/games/v1"))return new JSONArray();
+            if(url.endsWith("/deals/v2"))return new JSONObject().put("list",new JSONArray()).put("hasMore",false);
+            return new JSONObject();
+        });
+        api.dashboard();
+        // 1 user/info + 3 lists + 5 discovery + 4 waitlist shop queries = 13
+        assertEquals(13,calls.size());
+        // Pre-seed completed collectionPrices cache for both games
+        String gen=api.generation();
+        long now=System.currentTimeMillis()/1000;
+        store.write("collectionPrices",new JSONObject().put("generation",gen)
+                .put("ids",ID+","+secondId).put("started",now).put("completed",now)
+                .put("offers",new JSONObject().put(ID,new JSONArray()).put(secondId,new JSONArray()))
+                .put("pages",new JSONObject().put("0",-1)).toString());
+        calls.clear();
+        api.changeList("library",ID,false);
+        assertFalse(store.containsKey("lists"));
+        // Removing 1 game prunes collectionPrices instead of deleting it
+        JSONObject colCache=new JSONObject(store.read("collectionPrices"));
+        assertEquals(secondId,colCache.getString("ids"));
+        assertFalse(colCache.getJSONObject("offers").has(ID));
+        assertTrue(colCache.getJSONObject("offers").has(secondId));
+        calls.clear();
+        // Next dashboard reuses discoveryCache + profile + completed waitPrices: only 3 list GETs (no user/info, no 5 discovery feeds, no 4 waitlist shop queries!)
+        api.dashboard();
+        assertEquals(3,calls.size());
+        for(String call:calls){
+            assertFalse(call.contains("/user/info/v2"));
+            assertFalse(call.contains("/deals/v2"));
+        }
+    }
+    @Test public void parallelPcLookupQueriesSteamFirstAndCachesMappings() throws Exception {
+        Memory store=new Memory();
+        store.write("personalKey","key");
+        List<String> lookups=new ArrayList<>();
+        MobileApi api=new MobileApi(store,"client",(url,m,h,k,f,b)->{
+            if(url.contains("/lookup/shop/"))lookups.add(url);
+            if(url.contains("/lookup/shop/61/"))return new JSONObject().put(ID,new JSONArray().put("app/220"));
+            return new JSONObject();
+        });
+        java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            JSONArray games=new JSONArray().put(game());
+            JSONArray first=api.filterPcSearchParallel("portal",games,pool);
+            assertEquals(1,first.length());
+            // Steam resolved 100% of candidates -> GOG (35) & Epic (16) skipped!
+            assertEquals(1,lookups.size());
+            assertTrue(lookups.get(0).contains("/lookup/shop/61/"));
+            // Second search for same UUID hits pcMappings cache -> 0 lookup calls!
+            JSONArray second=api.filterPcSearchParallel("portal 2",games,pool);
+            assertEquals(1,second.length());
+            assertEquals(1,lookups.size());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+    @Test public void monitoredPricesReusesFreshCachedWishlist() throws Exception {
+        Memory store=new Memory();
+        long now=System.currentTimeMillis()/1000;
+        store.write("oauth",new JSONObject().put("access_token","tok").put("expires",now+3600).toString());
+        store.write("personalKey","key");
+        MobileApi api=new MobileApi(store,"client",(url,m,h,k,f,b)->{
+            if(url.endsWith("/waitlist/games/v1"))fail("Should reuse fresh cached wishlist");
+            return new JSONArray().put(new JSONObject().put("id",ID).put("deals",new JSONArray().put(offer("Steam","INR"))));
+        });
+        store.write("lists",new JSONObject().put("generation",api.generation()).put("saved",now)
+                .put("wishlist",new JSONArray().put(game())).toString());
+        PriceAlerts alerts=new PriceAlerts(store);
+        alerts.configureUniversal(new JSONArray().put(game()),PriceAlerts.LOW,new JSONArray("[61]"));
+        JSONObject result=api.monitoredPrices(alerts);
+        assertEquals(1,result.getJSONArray(ID).length());
+    }
+    @Test public void gameCatalogSlicesCachedHistoryAllForYearAndQuarter() throws Exception {
+        Memory store=new Memory();
+        store.write("personalKey","key");
+        int[] calls={0};
+        java.time.Instant now=java.time.Instant.now();
+        JSONArray history=new JSONArray()
+                .put(new JSONObject().put("timestamp",now.minus(10,java.time.temporal.ChronoUnit.DAYS).toString()))
+                .put(new JSONObject().put("timestamp",now.minus(200,java.time.temporal.ChronoUnit.DAYS).toString()))
+                .put(new JSONObject().put("timestamp",now.minus(500,java.time.temporal.ChronoUnit.DAYS).toString()));
+        MobileApi api=new MobileApi(store,"client",(url,m,h,k,f,b)->{
+            calls[0]++;
+            return history;
+        });
+        GameCatalog catalog=new GameCatalog(api,store);
+        assertEquals(3,catalog.load(game(),"historyAll").getJSONArray("data").length());
+        assertEquals(1,calls[0]);
+        assertEquals(2,catalog.load(game(),"historyYear").getJSONArray("data").length());
+        assertEquals(1,catalog.load(game(),"history").getJSONArray("data").length());
+        assertEquals(1,calls[0]);
+    }
 }

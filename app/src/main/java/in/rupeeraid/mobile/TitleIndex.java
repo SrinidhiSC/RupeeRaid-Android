@@ -9,6 +9,7 @@ import java.util.regex.Pattern;
 final class TitleIndex {
     private static final Pattern MARKS=Pattern.compile("\\p{M}+"), PUNCT=Pattern.compile("[^\\p{L}\\p{N}]+");
     static String words(String raw){
+        if(raw==null || raw.isEmpty())return "";
         String plain=MARKS.matcher(Normalizer.normalize(raw,Normalizer.Form.NFD)).replaceAll("");
         return PUNCT.matcher(plain.toLowerCase(Locale.ROOT)).replaceAll(" ").trim();
     }
@@ -41,11 +42,17 @@ final class TitleIndex {
         for(JSONObject game:Market.rows(snapshot,"search",Market.ALL,"","Default"))entries.add(new Entry(game));
     }
     List<JSONObject> suggestions(String input){
-        String q=words(input),compact=q.replace(" ","");String[] terms=q.split(" ");
-        List<List<JSONObject>> buckets=new ArrayList<>();
+        String q=words(input);
+        if(q.isEmpty()){
+            List<JSONObject> result=new ArrayList<>(entries.size());
+            for(Entry e:entries)result.add(e.game);
+            return result;
+        }
+        String compact=q.replace(" ","");String[] terms=q.split(" ");
+        List<List<JSONObject>> buckets=new ArrayList<>(5);
         for(int i=0;i<5;i++)buckets.add(new ArrayList<>());
         for(Entry e:entries){
-            int score=q.isEmpty()?0:e.score(q,terms,compact);
+            int score=e.score(q,terms,compact);
             if(score<5)buckets.get(score).add(e.game);
         }
         List<JSONObject> result=new ArrayList<>();for(List<JSONObject> bucket:buckets)result.addAll(bucket);

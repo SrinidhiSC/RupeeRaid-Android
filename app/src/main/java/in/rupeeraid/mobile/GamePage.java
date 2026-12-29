@@ -15,6 +15,9 @@ import static in.rupeeraid.mobile.MarketWidgets.*;
 final class GamePage {
     private static final String[][] TABS={{"offers","Offers"},{"history","Price history"},
             {"series","Series"},{"subscriptions","Subscriptions"},{"giveaways","Giveaways"},{"about","About"},{"stats","Community"}};
+    private static final java.time.format.DateTimeFormatter SAME_YEAR_FMT=java.time.format.DateTimeFormatter.ofPattern("MMM d",Locale.ENGLISH);
+    private static final java.time.format.DateTimeFormatter FULL_DATE_FMT=java.time.format.DateTimeFormatter.ofPattern("MMM d, yyyy",Locale.ENGLISH);
+    private static final java.util.regex.Pattern NON_ALNUM=java.util.regex.Pattern.compile("[^a-z0-9]+");
     final String id;
     String tab="offers",offerMessage="";
     boolean offersPending;
@@ -32,6 +35,7 @@ final class GamePage {
     private LinearLayout hero,offerHeader,actions;
     private View heroLoading;
     private ImageView cover;
+    private String heroUrl="",heroFallback="";
     private int requestGeneration;
     private boolean redrawQueued,aboutExpanded;
     private int historyShop=-1,scrollY,tabX;
@@ -49,7 +53,9 @@ final class GamePage {
         hero.setVisibility(View.INVISIBLE);
         heroLoading=w.loadingRows("Loading game overview");heroLoading.setBackground(w.shape(PANEL,20));
         heroFrame.addView(heroLoading,new FrameLayout.LayoutParams(-1,-1));
-        FrameLayout artwork=new FrameLayout(a);artwork.setBackground(w.shape(PANEL,14));artwork.setClipToOutline(true);
+        FrameLayout artwork=new FrameLayout(a);artwork.setClipToOutline(true);
+        w.action(artwork,w.shape(PANEL,14),()->{if(!heroUrl.isEmpty())MarketWidgets.showImageViewer(a,heroUrl,heroFallback,Market.text(this.game,"title"));});
+        artwork.setContentDescription("Zoom cover image");
         hero.addView(artwork,new LinearLayout.LayoutParams(w.dp(104),w.dp(150)));
         cover=w.artView();artwork.addView(cover,new FrameLayout.LayoutParams(-1,-1));
         LinearLayout head=w.column();w.pad(head,14,3,0,0);head.setMinimumHeight(w.dp(150));hero.addView(head,new LinearLayout.LayoutParams(0,-2,1));
@@ -70,7 +76,7 @@ final class GamePage {
         if(a.catalogAvailable() && !loaded.containsKey("about"))request("about");
         paintTabs(false);paintContent();
         final int oldY=scrollY,oldX=tabX;ScrollView current=scroll;HorizontalScrollView strip=tabs;
-        current.post(()->{current.scrollTo(0,oldY);strip.scrollTo(oldX,0);});
+        current.post(()->{if(current.isAttachedToWindow()){current.scrollTo(0,oldY);strip.scrollTo(oldX,0);}});
     }
     void update(JSONObject latest){
         game=latest;
@@ -124,10 +130,14 @@ final class GamePage {
         if(a.catalogAvailable() && !loaded.containsKey("about"))return;
         String portrait=info==null?"":Market.art(info,"boxart");
         if(portrait.isEmpty())portrait=Market.art(game,"boxart");
-        String url=portrait.isEmpty()?Market.art(game,"banner600","banner400","banner300","banner145"):portrait;
+        String banner=Market.art(game,"banner600","banner400","banner300","banner145");
+        String url=portrait.isEmpty()?banner:portrait;
+        heroUrl=url;
+        heroFallback=banner.equals(url)?"":banner;
         ImageView target=cover;
+        target.setTag(R.id.tag_image_title,Market.text(game,"title"));
         w.heroArt(target,url,!portrait.isEmpty(),()->{
-            if(target!=cover || !screen.isGame(this))return;
+            if(a.isFinishing() || a.isDestroyed() || target!=cover || !screen.isGame(this))return;
             boolean firstReveal=hero.getVisibility()!=View.VISIBLE;
             heroLoading.setVisibility(View.GONE);hero.setVisibility(View.VISIBLE);
             if(firstReveal && motion(a)){
@@ -213,7 +223,10 @@ final class GamePage {
         }
         if(data instanceof JSONObject){if(active.equals("about"))about((JSONObject)data);else stats((JSONObject)data);}
         if(active.equals("stats") && !(data instanceof JSONObject) && info()!=null)stats(new JSONObject());
-        if(data!=null && page.optLong("saved")>0)line(content,"Saved "+age(Instant.ofEpochSecond(page.optLong("saved")).toString()).toLowerCase(Locale.ROOT),11,MUTED,false,14);
+        if(data!=null && page.optLong("saved")>0){
+            String savedAge=age(Instant.ofEpochSecond(page.optLong("saved")).toString());
+            if(!savedAge.isEmpty())line(content,"Saved "+savedAge.toLowerCase(Locale.ROOT),11,MUTED,false,14);
+        }
         if(active.equals("series"))button(content,"Search other titles",()->screen.relatedSearch(GameCatalog.seriesQuery(Market.text(game,"title"))));
     }
     private void request(String key){
@@ -232,12 +245,12 @@ final class GamePage {
         a.gameSection(target,key,result->{
             if(generation!=requestGeneration)return;
             waiting.remove(key);loaded.put(key,result);
-            if(!screen.isGame(this))return;
+            if(a.isFinishing() || a.isDestroyed() || !screen.isGame(this))return;
             if(key.equals("about"))showHeroInfo();
             if(!redrawQueued && (tab.equals("offers") || tab.equals(key) || tab.equals("about") && key.equals("editorial") || tab.equals("stats") && key.equals("about") || tab.equals("history") && historyKey.equals(key))){
                 redrawQueued=true;
                 android.view.Choreographer.getInstance().postFrameCallback(time->{
-                    redrawQueued=false;if(screen.isGame(this))paintContent();
+                    redrawQueued=false;if(!a.isFinishing() && !a.isDestroyed() && screen.isGame(this))paintContent();
                 });
             }
         });
@@ -381,7 +394,8 @@ final class GamePage {
             if(!verified)meta.add(Market.NO_PRICE);
             if(low>=0)meta.add("Store low "+money(low));
             if(!drmChip.isEmpty() && period!=Market.LowPeriod.NONE)meta.add(drmChip);
-            if(!Market.text(row,"updated").isEmpty())meta.add("Updated "+age(Market.text(row,"updated")).toLowerCase(Locale.ROOT));
+            String updatedAge=age(Market.text(row,"updated"));
+            if(!updatedAge.isEmpty())meta.add("Updated "+updatedAge.toLowerCase(Locale.ROOT));
             if(row.optLong("cachedAt")>0)meta.add("Checked "+shortDate(row.optLong("cachedAt")));
             if(row.optLong("expiry")>0)meta.add("Ends "+shortDate(row.optLong("expiry")));
 
@@ -438,7 +452,7 @@ final class GamePage {
         try{
             java.time.LocalDate d=Instant.ofEpochSecond(epochSec).atZone(java.time.ZoneId.systemDefault()).toLocalDate();
             boolean sameYear=d.getYear()==java.time.LocalDate.now().getYear();
-            return d.format(java.time.format.DateTimeFormatter.ofPattern(sameYear?"MMM d":"MMM d, yyyy",Locale.ENGLISH));
+            return d.format(sameYear?SAME_YEAR_FMT:FULL_DATE_FMT);
         }catch(Exception e){return date(Instant.ofEpochSecond(epochSec).toString());}
     }
     private void related(JSONArray rows){
@@ -472,7 +486,7 @@ final class GamePage {
         }
         if(offer!=null){
             long p=offer.optLong("paise");
-            TextView priceTv=w.text(money(p),13.5f,p==0?GREEN:WHITE,true);
+            TextView priceTv=w.text(money(p),13.5f,p==0?lowColor(Market.LowPeriod.ALL_TIME):WHITE,true);
             priceTv.setPadding(0,0,w.dp(5),0);row.addView(priceTv);
         }
         row.addView(new Icon(a,"next",MUTED),new LinearLayout.LayoutParams(w.dp(13),w.dp(13)));
@@ -565,7 +579,7 @@ final class GamePage {
             bestPriceRow.addView(w.text(bestPending?"Loading…":"Unavailable",14,MUTED,true));
         }else{
             long amt=best.optLong("paise");
-            int priceCol=amt==0?GREEN:(bestTier==Market.LowPeriod.NONE?WHITE:lowColor(bestTier));
+            int priceCol=amt==0?lowColor(Market.LowPeriod.ALL_TIME):(bestTier==Market.LowPeriod.NONE?WHITE:lowColor(bestTier));
             TextView pTv=w.text(money(amt),24,priceCol,true);
             bestPriceRow.addView(pTv);
             if(best.optInt("cut")>0){
@@ -854,17 +868,16 @@ final class GamePage {
                 line(cell,time,14.5f,WHITE,true,0);
 
                 // Proportional thin bar track + fill
-                FrameLayout track=new FrameLayout(a);
+                LinearLayout track=w.row();
+                track.setWeightSum(1f);
                 track.setBackground(w.bordered(RAISED,0,0,3));
                 LinearLayout.LayoutParams trLp=new LinearLayout.LayoutParams(-1,w.dp(3.5f));
                 trLp.topMargin=w.dp(6);cell.addView(track,trLp);
                 float ratio=Math.max(.08f,Math.min(1f,(float)sec/(float)maxSec));
                 View fill=new View(a);fill.setBackground(w.bordered(barColors[i],0,0,3));
-                track.post(()->{
-                    int fw=Math.max(w.dp(4),Math.round(track.getWidth()*ratio));
-                    fill.setLayoutParams(new FrameLayout.LayoutParams(fw,-1));
-                });
-                track.addView(fill,new FrameLayout.LayoutParams(0,-1));
+                fill.setMinimumWidth(w.dp(4));
+                track.addView(fill,new LinearLayout.LayoutParams(0,-1,ratio));
+                if(ratio<1f)track.addView(new View(a),new LinearLayout.LayoutParams(0,-1,1f-ratio));
 
                 line(cell,labels[i],10,MUTED,false,5);
                 play.addView(cell,cellLp);
@@ -984,8 +997,8 @@ final class GamePage {
     private static String formatDevPublisher(String dev,String pub){
         if(dev.isEmpty())return pub;
         if(pub.isEmpty())return dev;
-        String dNorm=dev.toLowerCase(Locale.ROOT).replace('k','c').replaceAll("[^a-z0-9]+"," ").trim();
-        String pNorm=pub.toLowerCase(Locale.ROOT).replace('k','c').replaceAll("[^a-z0-9]+"," ").trim();
+        String dNorm=NON_ALNUM.matcher(dev.toLowerCase(Locale.ROOT).replace('k','c')).replaceAll(" ").trim();
+        String pNorm=NON_ALNUM.matcher(pub.toLowerCase(Locale.ROOT).replace('k','c')).replaceAll(" ").trim();
         if(dNorm.equals(pNorm) || dNorm.contains(pNorm) || pNorm.contains(dNorm))return dev;
         String dFirst=dNorm.contains(" ")?dNorm.substring(0,dNorm.indexOf(' ')):dNorm;
         String pFirst=pNorm.contains(" ")?pNorm.substring(0,pNorm.indexOf(' ')):pNorm;
@@ -999,11 +1012,13 @@ final class GamePage {
         WrapLayout(android.content.Context c,int hGap,int vGap){super(c);this.hGap=hGap;this.vGap=vGap;}
         @Override protected void onMeasure(int widthSpec,int heightSpec){
             int maxW=Math.max(0,MeasureSpec.getSize(widthSpec)-getPaddingLeft()-getPaddingRight());
+            int childW=MeasureSpec.makeMeasureSpec(maxW,MeasureSpec.AT_MOST);
+            int childH=MeasureSpec.makeMeasureSpec(0,MeasureSpec.UNSPECIFIED);
             int x=0,y=getPaddingTop(),rowH=0;
             for(int i=0;i<getChildCount();i++){
                 View child=getChildAt(i);
                 if(child.getVisibility()==GONE)continue;
-                measureChild(child,MeasureSpec.makeMeasureSpec(maxW,MeasureSpec.AT_MOST),MeasureSpec.UNSPECIFIED);
+                child.measure(childW,childH);
                 int cw=child.getMeasuredWidth(),ch=child.getMeasuredHeight();
                 if(x>0 && x+cw>maxW){y+=rowH+vGap;x=0;rowH=0;}
                 x+=cw+hGap;rowH=Math.max(rowH,ch);

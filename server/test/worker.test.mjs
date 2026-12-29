@@ -203,3 +203,15 @@ test("honors ITAD Retry-After across users and hides the upstream error body", a
   assert.equal(second.status, 429);
   assert.equal(limited.upstream.length, 1);
 });
+
+test("caches public detail routes when cache TTLs are configured", async t => {
+  const cached = fixture({ SEARCH_CACHE_SECONDS: 60, PRICE_CACHE_SECONDS: 60 });
+  t.after(() => cached.worker.dispose());
+  const infoPath = "/v1/games/info/v2?id=" + games[0];
+  const lowPath = "/v1/games/storelow/v2?country=IN";
+  assert.equal((await cached.request(infoPath, { headers: headers() })).status, 200);
+  assert.equal((await cached.request(infoPath, { headers: headers() })).status, 200);
+  assert.equal((await cached.request(lowPath, prices(games))).status, 200);
+  assert.equal((await cached.request(lowPath, prices([...games].reverse()))).status, 200);
+  assert.equal(cached.upstream.length, 2);
+});

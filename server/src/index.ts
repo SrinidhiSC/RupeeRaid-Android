@@ -14,7 +14,7 @@ interface Env {
   LIMITS: DurableObjectNamespace<RequestLimits>;
 }
 
-const PROFILE_REUSE_MS = 30_000;
+const PROFILE_REUSE_MS = 5 * 60_000;
 
 async function sha256(value: string) {
   const bytes = new TextEncoder().encode(value);
@@ -25,7 +25,8 @@ async function sha256(value: string) {
 function profileExpiry(token: string, checkedAt: number) {
   // ITAD already accepted the token. Its exp can only shorten the reuse window.
   try {
-    const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const raw = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const payload = raw.padEnd(raw.length + ((4 - (raw.length % 4)) % 4), "=");
     const exp = JSON.parse(atob(payload)).exp;
     if (Number.isSafeInteger(exp)) return Math.min(checkedAt + PROFILE_REUSE_MS, exp * 1000);
   } catch { /* Keep the verification window short for tokens without a readable expiry. */ }
@@ -85,7 +86,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext) {
     : await pricesRoute(request, url.searchParams);
   const userLimit = env.REQUESTS_PER_USER_PER_MINUTE;
   const sharedLimit = env.UPSTREAM_REQUESTS_PER_FIVE_MINUTES;
-  const allowedUsers = env.ITAD_PILOT_USERNAMES.split(",").map(username => username.trim()).filter(Boolean);
+  const allowedUsers = (env.ITAD_PILOT_USERNAMES ?? "").split(",").map(username => username.trim()).filter(Boolean);
   if (!Number.isInteger(userLimit) || userLimit < 1 || !Number.isInteger(sharedLimit) || sharedLimit < 1
       || !env.ITAD_API_KEY?.trim() || !allowedUsers.length) {
     return error(503, "not_configured", "The API connection is not configured.");
@@ -107,14 +108,17 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext) {
       headers: { Accept: "application/json", Authorization: `Bearer ${token}`, "Cache-Control": "no-store" },
       cf: { cacheTtl: 0 }, redirect: "manual", signal: AbortSignal.timeout(5000),
     });
-    if (profile.status === 401) return authError();
-    if (profile.status === 403) return error(403, "itad_profile_access_required", "ITAD account access is required.");
-    if (profile.status === 429) {
-      const seconds = retryDelay(profile.headers.get("Retry-After"));
-      await budget.pause(seconds);
-      return tooManyRequests(seconds, "upstream_rate_limit");
+    if (!profile.ok) {
+      void profile.body?.cancel().catch(() => {});
+      if (profile.status === 401) return authError();
+      if (profile.status === 403) return error(403, "itad_profile_access_required", "ITAD account access is required.");
+      if (profile.status === 429) {
+        const seconds = retryDelay(profile.headers.get("Retry-After"));
+        await budget.pause(seconds);
+        return tooManyRequests(seconds, "upstream_rate_limit");
+      }
+      throw new Error();
     }
-    if (!profile.ok) throw new Error();
     const data = JSON.parse(await readBoundedText(profile.body, 8192));
     username = data?.username;
     } catch {
@@ -130,7 +134,13 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext) {
   const userDelay = await env.LIMITS.getByName(`user:${username}`).reserve(userLimit, 60);
   if (userDelay) return tooManyRequests(userDelay, "user_rate_limit");
 
-  const ttl = search ? env.SEARCH_CACHE_SECONDS : prices ? env.PRICE_CACHE_SECONDS : 0;
+  const ttl = search
+    ? env.SEARCH_CACHE_SECONDS
+    : prices
+    ? env.PRICE_CACHE_SECONDS
+    : detail
+    ? (url.pathname === "/v1/games/info/v2" || detail.keyless ? env.SEARCH_CACHE_SECONDS : env.PRICE_CACHE_SECONDS)
+    : 0;
   const cache = Number.isInteger(ttl) && ttl > 0 ? await caches.open("rupeeraid-shared-v1") : undefined;
   const key = cache ? await cacheKey(url.origin, upstreamUrl, method, body) : undefined;
   if (cache && key) {
@@ -150,11 +160,13 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext) {
     return error(502, "upstream_unavailable", "ITAD could not be reached.");
   }
   if (upstream.status === 429) {
+    void upstream.body?.cancel().catch(() => {});
     const seconds = retryDelay(upstream.headers.get("Retry-After"));
     await budget.pause(seconds);
     return tooManyRequests(seconds, "upstream_rate_limit");
   }
   if (!upstream.ok || !/^application\/json\b/i.test(upstream.headers.get("Content-Type") ?? "")) {
+    void upstream.body?.cancel().catch(() => {});
     return error(502, "upstream_unavailable", "ITAD did not return the requested data.");
   }
   try {

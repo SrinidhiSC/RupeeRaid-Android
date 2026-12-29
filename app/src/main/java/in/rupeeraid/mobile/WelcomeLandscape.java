@@ -51,6 +51,10 @@ final class WelcomeLandscape extends View {
             canvas.drawRect(x-1,y,x+1,y+6,ink);
         }
         canvas.restore();
-        if(animate && isShown() && getWindowVisibility()==VISIBLE)postInvalidateDelayed(80);
+        if(animate && isAttachedToWindow() && isShown() && getWindowVisibility()==VISIBLE)postInvalidateDelayed(80);
+    }
+    @Override protected void onDetachedFromWindow(){
+        super.onDetachedFromWindow();
+        removeCallbacks(null);
     }
 }

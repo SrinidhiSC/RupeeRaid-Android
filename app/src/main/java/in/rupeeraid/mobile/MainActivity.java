@@ -38,12 +38,15 @@ public final class MainActivity extends Activity {
             this.list=list;this.game=game;this.add=add;this.basePresent=basePresent;this.baseGame=baseGame;
         }
     }
+    private static final SecureRandom RANDOM=new SecureRandom();
     private final Handler handler=new Handler(Looper.getMainLooper());
     private Vault vault;
     private MobileApi api;
     private MarketScreen screen;
     private String clientId;
     private Intent deferred;
+    private AlertDialog activeUpdateDialog;
+    private boolean startingSignIn;
     JSONObject data=new JSONObject(),alertState=new JSONObject();
     String note="";
     boolean signedIn,personal,busy,ready;
@@ -51,10 +54,37 @@ public final class MainActivity extends Activity {
     boolean manualSync,loadingFirstFeed,storageUnavailable;
     android.content.SharedPreferences accountPrefs(){return getSharedPreferences("MainActivity",MODE_PRIVATE);}
     long backoff;
+    private static final long AUTO_RETRY_SECONDS=60,WARNING_RETRY_SECONDS=300,LIBRARY_RETRY_SECONDS=60;
     private long lastAutoAttempt;
+    private volatile long lastLibraryAttempt;
+    private final java.util.Set<String> inFlightDetailIds=java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private final java.util.Map<String,java.util.List<Consumer<JSONObject>>> inFlightGameSections=new java.util.HashMap<>();
     private final Runnable tick=new Runnable(){
         public void run(){screen.clock();handler.postDelayed(this,1000);}
     };
+
+    private static String resolveClientId(String raw){
+        String trimmed=raw==null?"":raw.trim();
+        if(!trimmed.isEmpty())return trimmed;
+        return BuildConfig.ITAD_CLIENT_ID==null?"":BuildConfig.ITAD_CLIENT_ID.trim();
+    }
+    private static boolean hasValidOauthToken(String raw){
+        if(raw==null || raw.isEmpty())return false;
+        try{return !Market.text(new JSONObject(raw),"access_token").isEmpty();}
+        catch(Exception ignored){return false;}
+    }
+    private boolean hasNextSession(){
+        try{return !vault.read("nextSession").isEmpty();}
+        catch(Exception ignored){return false;}
+    }
+    private void cancelNotifications(){
+        android.app.NotificationManager nm=getSystemService(android.app.NotificationManager.class);
+        if(nm!=null)nm.cancelAll();
+    }
+    private void cancelNotification(String id){
+        android.app.NotificationManager nm=getSystemService(android.app.NotificationManager.class);
+        if(nm!=null)nm.cancel(id,1);
+    }
 
     static final float[] DISPLAY_SCALES={.85f,.92f,1f,1.08f};
     static final String[] DISPLAY_SCALE_LABELS={"Small (85%)","Compact (92%)","Default (100%)","Large (108%)"};
@@ -98,14 +128,16 @@ public final class MainActivity extends Activity {
         applyRefreshRate();
         vault=new Vault(this);
         android.content.SharedPreferences legacy=getPreferences(0);
-        if(legacy!=accountPrefs()){
-            android.content.SharedPreferences.Editor migration=accountPrefs().edit();
+        android.content.SharedPreferences prefs=accountPrefs();
+        if(legacy!=prefs){
+            android.content.SharedPreferences.Editor migration=prefs.edit();
+            boolean migrated=false;
             for(String field:new String[]{"nickname","clientId"})
-                if(!accountPrefs().contains(field) && legacy.contains(field))migration.putString(field,legacy.getString(field,""));
-            if(!accountPrefs().contains("introStep") && legacy.contains("introStep"))migration.putInt("introStep",legacy.getInt("introStep",0));
-            migration.apply();
+                if(!prefs.contains(field) && legacy.contains(field)){migration.putString(field,legacy.getString(field,""));migrated=true;}
+            if(!prefs.contains("introStep") && legacy.contains("introStep")){migration.putInt("introStep",legacy.getInt("introStep",0));migrated=true;}
+            if(migrated)migration.apply();
         }
-        clientId=accountPrefs().getString("clientId",BuildConfig.ITAD_CLIENT_ID);
+        clientId=resolveClientId(prefs.getString("clientId",BuildConfig.ITAD_CLIENT_ID));
         api=new MobileApi(vault,clientId,MobileApi::send);
         screen=new MarketScreen(this);
         if(saved!=null)screen.restore(saved);
@@ -114,10 +146,11 @@ public final class MainActivity extends Activity {
     void restoreAccount(){
         ready=false;storageUnavailable=false;
         screen.render(false);
+        Context app=getApplicationContext();
         io.execute(()->{
             boolean session,key;
             try{
-                session=!vault.read("oauth").isEmpty();
+                session=hasValidOauthToken(vault.read("oauth"));
                 key=session && !BuildConfig.ITAD_STAGING_PROXY && !vault.read("personalKey").isEmpty();
             }catch(Vault.CredentialUnavailable unavailable){
                 runOnUiThread(()->{
@@ -131,7 +164,7 @@ public final class MainActivity extends Activity {
             final JSONObject snapshot=cached,alerts=session?readAlerts():new JSONObject();
             final long accountRetry=BuildConfig.ITAD_STAGING_PROXY?api.cooldownUntil(false):accountPrefs().getLong("backoff",0);
             final long catalogRetry=BuildConfig.ITAD_STAGING_PROXY?api.cooldownUntil(true):accountRetry;
-            if(session)AlertJob.schedule(this,alerts.has("universal") || alerts.optJSONObject("rules")!=null && alerts.optJSONObject("rules").length()>0);
+            if(session)AlertJob.schedule(app,alerts.has("universal") || alerts.optJSONObject("rules")!=null && alerts.optJSONObject("rules").length()>0);
             runOnUiThread(()->{
                 if(isDestroyed())return;
                 data=snapshot;alertState=alerts;signedIn=session;personal=key;ready=true;
@@ -139,7 +172,7 @@ public final class MainActivity extends Activity {
                     accountPrefs().edit().putInt("introStep",2).apply();
                 backoff=accountRetry;catalogBackoff=catalogRetry;
                 screen.render(false);
-                if(!handle(getIntent()) && signedIn){
+                if(!isFinishing() && !handle(getIntent()) && signedIn){
                     refreshIfExpired();
                     if(screen.showingLibrary())libraryPrices();
                 }
@@ -148,10 +181,12 @@ public final class MainActivity extends Activity {
     }
     void applyRefreshRate(){
         android.view.Display display=getWindowManager().getDefaultDisplay();
+        if(display==null)return;
         float highest=0;
         if(getSharedPreferences("appearance",0).getBoolean("highRefresh",true)){
             android.view.Display.Mode current=display.getMode();
-            for(android.view.Display.Mode mode:display.getSupportedModes()){
+            android.view.Display.Mode[] modes=display.getSupportedModes();
+            if(current!=null && modes!=null)for(android.view.Display.Mode mode:modes){
                 if(mode.getPhysicalWidth()==current.getPhysicalWidth() && mode.getPhysicalHeight()==current.getPhysicalHeight())
                     highest=Math.max(highest,mode.getRefreshRate());
             }
@@ -162,7 +197,11 @@ public final class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent intent) {super.onNewIntent(intent);setIntent(intent);if(ready && !storageUnavailable)handle(intent);}
     @Override protected void onStart() {super.onStart();UpdateJob.schedule(this);UpdateJob.checkOnOpen(getApplicationContext());screen.resumeSearch();handler.post(tick);if(ready && signedIn){reloadAlerts();refreshIfExpired();}}
     @Override protected void onStop() {screen.pauseSearch();handler.removeCallbacks(tick);super.onStop();}
-    @Override protected void onDestroy(){screen.dispose();super.onDestroy();}
+    @Override protected void onDestroy(){
+        if(activeUpdateDialog!=null && activeUpdateDialog.isShowing())activeUpdateDialog.dismiss();
+        activeUpdateDialog=null;
+        screen.dispose();super.onDestroy();
+    }
     @Override protected void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);screen.save(b);}
     @Override public void onBackPressed(){if(!screen.back())super.onBackPressed();}
 
@@ -186,9 +225,12 @@ public final class MainActivity extends Activity {
     private static final int ALLOW_UPDATE_INSTALL=337;
 
     void checkForUpdates(){
-        if(downloadingUpdate)return;
+        if(downloadingUpdate || isFinishing() || isDestroyed())return;
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("App updates")
-                .setMessage("Checking for a newer RupeeRaid build…").setNegativeButton("Close",null).show();
+                .setMessage("Checking for a newer RupeeRaid build…").setNegativeButton("Close",null).create();
+        dialog.setOnDismissListener(d->{if(activeUpdateDialog==dialog)activeUpdateDialog=null;});
+        activeUpdateDialog=dialog;
+        dialog.show();
         UpdateJob.IO.execute(()->{
             AppUpdate.Release release;
             try{release=AppUpdate.latest();}
@@ -202,17 +244,23 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 dialog.dismiss();
-                new AlertDialog.Builder(this).setTitle("Update available").setMessage("RupeeRaid "+latest.description())
-                        .setNegativeButton("Later",null).setPositiveButton("Download",(d,i)->downloadUpdate(latest)).show();
+                AlertDialog prompt=new AlertDialog.Builder(this).setTitle("Update available").setMessage("RupeeRaid "+latest.description())
+                        .setNegativeButton("Later",null).setPositiveButton("Download",(d,i)->downloadUpdate(latest)).create();
+                prompt.setOnDismissListener(d->{if(activeUpdateDialog==prompt)activeUpdateDialog=null;});
+                activeUpdateDialog=prompt;
+                prompt.show();
             });
         });
     }
 
     private void downloadUpdate(AppUpdate.Release release){
-        if(downloadingUpdate)return;
+        if(downloadingUpdate || isFinishing() || isDestroyed())return;
         downloadingUpdate=true;
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Downloading RupeeRaid")
-                .setMessage("Downloading and verifying the update…").setCancelable(false).show();
+                .setMessage("Downloading and verifying the update…").setCancelable(false).create();
+        dialog.setOnDismissListener(d->{if(activeUpdateDialog==dialog)activeUpdateDialog=null;});
+        activeUpdateDialog=dialog;
+        dialog.show();
         Context app=getApplicationContext();
         UpdateJob.IO.execute(()->{
             java.io.File verified;
@@ -222,11 +270,14 @@ public final class MainActivity extends Activity {
             runOnUiThread(()->{
                 downloadingUpdate=false;
                 if(isFinishing() || isDestroyed())return;
-                dialog.dismiss();
+                if(dialog.isShowing())dialog.dismiss();
                 if(result==null){
-                    new AlertDialog.Builder(this).setTitle("Update unavailable")
+                    AlertDialog err=new AlertDialog.Builder(this).setTitle("Update unavailable")
                             .setMessage("The download or verification failed. Check for updates and try again.")
-                            .setPositiveButton("OK",null).show();
+                            .setPositiveButton("OK",null).create();
+                    err.setOnDismissListener(d->{if(activeUpdateDialog==err)activeUpdateDialog=null;});
+                    activeUpdateDialog=err;
+                    err.show();
                     return;
                 }
                 pendingUpdate=result;
@@ -272,7 +323,9 @@ public final class MainActivity extends Activity {
                     if(isDestroyed())return;
                     busy=false;manualSync=false;done.accept(result);screen.status();resumeCallback();
                 });
-            }catch(Exception e){runOnUiThread(()->{
+            }catch(Exception e){
+                final boolean stagedSession=e instanceof MobileApi.Failure && ((MobileApi.Failure)e).status==409 && hasNextSession();
+                runOnUiThread(()->{
                 if(isDestroyed())return;
                 busy=false;manualSync=false;loadingFirstFeed=false;
                 if(e instanceof MobileApi.Failure){
@@ -280,8 +333,10 @@ public final class MainActivity extends Activity {
                     note=failure.getMessage();
                     if(failure.retry>0)pause(failure.retry,failure.proxy);
                     if(failure.status==401 && signedIn){note="Your session needs attention. Reconnect IsThereAnyDeal in Account. Your saved lists are available.";}
-                    if(failure instanceof MobileApi.Consent && signedIn)permissionDialog(((MobileApi.Consent)failure).scope);
-                    if(failure.status==409 && signedIn && !vault.read("nextSession").isEmpty())switchSessionDialog();
+                    if(!isFinishing()){
+                        if(failure instanceof MobileApi.Consent && signedIn)permissionDialog(((MobileApi.Consent)failure).scope);
+                        if(failure.status==409 && signedIn && stagedSession)switchSessionDialog();
+                    }
                 }else note="Couldn’t finish syncing. Check your connection. Saved games are still available.";
                 screen.render(false);resumeCallback();
             });}
@@ -295,16 +350,22 @@ public final class MainActivity extends Activity {
     }
     private void resumeCallback(){if(!busy && deferred!=null){Intent next=deferred;deferred=null;callback(next);}}
     void refreshIfExpired(){
-        if(!signedIn || busy || remaining()>0 || now()-lastAutoAttempt<60)return;
+        long now=now();
+        if(!signedIn || busy || remaining()>0)return;
         if(!catalogAvailable() && accountPrefs().getInt("introStep",0)==1)return;
-        if(data.optInt("schema")==2 && MobileApi.fresh(data.optLong("saved"),now()) &&
-                (!BuildConfig.ITAD_STAGING_PROXY || data.optInt("stagingProxy")==2) && Market.text(data,"warning").isEmpty())return;
-        lastAutoAttempt=now();
+        boolean hasFreshSnapshot=data.optInt("schema")==2 && MobileApi.fresh(data.optLong("saved"),now) &&
+                (!BuildConfig.ITAD_STAGING_PROXY || data.optInt("stagingProxy")==2);
+        boolean hasWarning=!Market.text(data,"warning").isEmpty();
+        if(hasFreshSnapshot && !hasWarning)return;
+        long minInterval=(hasFreshSnapshot && hasWarning)?WARNING_RETRY_SECONDS:AUTO_RETRY_SECONDS;
+        if(now-lastAutoAttempt<minInterval)return;
+        lastAutoAttempt=now;
         refresh();
     }
     void manualRefresh(){
         if(busy)return;
         if(remaining()>0){notice("Refresh available in "+remaining()+" seconds.");return;}
+        lastLibraryAttempt=0;
         refresh(true);
     }
     private void refresh(){ refresh(false); }
@@ -313,21 +374,32 @@ public final class MainActivity extends Activity {
         manualSync=force;
         loadingFirstFeed=data.optLong("saved")==0;
         final JSONObject previous=data;
+        final boolean refreshLibrary=force && screen.showingLibrary();
         run(()->{
             if(force)api.beginRefresh();
             JSONObject snapshot=api.dashboard();
             // Keep the prior quotes for editions still owned when a dashboard refresh only returns membership.
-            JSONObject cachedLibrary=new JSONObject();
-            for(JSONObject game:Market.objects(previous.optJSONArray("library")))
+            JSONArray previousLibrary;
+            long previousLibrarySaved;
+            synchronized(snapshotLock){
+                previousLibrary=previous.optJSONArray("library");
+                previousLibrarySaved=previous.optLong("librarySaved");
+            }
+            java.util.Map<String,JSONArray> cachedLibrary=new java.util.HashMap<>();
+            for(JSONObject game:Market.objects(previousLibrary))
                 cachedLibrary.put(game.getString("id"),game.optJSONArray("offers"));
             for(JSONObject game:Market.objects(snapshot.optJSONArray("library"))){
-                JSONArray prior=cachedLibrary.optJSONArray(game.getString("id"));
-                if(prior!=null && prior.length()>0 && game.optJSONArray("offers").length()==0)game.put("offers",prior);
+                JSONArray prior=cachedLibrary.get(game.getString("id"));
+                JSONArray currentOffers=game.optJSONArray("offers");
+                if(prior!=null && prior.length()>0 && (currentOffers==null || currentOffers.length()==0))game.put("offers",prior);
             }
-            snapshot.put("librarySaved",previous.optLong("librarySaved"));
-            if(force && Market.text(snapshot,"warning").isEmpty()) {
+            // Defer full library pagination on manual refresh unless the user is viewing Library.
+            snapshot.put("librarySaved",force?0:previousLibrarySaved);
+            if(refreshLibrary && Market.text(snapshot,"warning").isEmpty()) {
                 try {
-                    snapshot.put("library",api.library(snapshot.getJSONArray("library"))).put("librarySaved",now());
+                    long ts=now();
+                    lastLibraryAttempt=ts;
+                    snapshot.put("library",api.library(snapshot.getJSONArray("library"))).put("librarySaved",ts);
                 } catch (java.io.IOException unavailable) {
                     snapshot.put("warning","Library prices could not be updated.");
                     if(unavailable instanceof MobileApi.Failure)snapshot.put("retryAfter",((MobileApi.Failure)unavailable).retry);
@@ -341,7 +413,8 @@ public final class MainActivity extends Activity {
             if(alerts.rules.length()>0 && Market.text(snapshot,"warning").isEmpty()){
                 JSONObject prices=new JSONObject();
                 for(String section:new String[]{"deals","trending","wishlist"})for(JSONObject g:Market.objects(snapshot.optJSONArray(section))){
-                    if(g.optJSONArray("offers")!=null && g.getJSONArray("offers").length()>0)prices.put(g.getString("id"),g.getJSONArray("offers"));
+                    JSONArray offers=g.optJSONArray("offers");
+                    if(offers!=null && offers.length()>0)prices.put(g.getString("id"),offers);
                 }
                 // A discovery row can contain only the headline deal. Compare complete store lists only.
                 JSONObject complete=new JSONObject();
@@ -362,7 +435,10 @@ public final class MainActivity extends Activity {
     }
     void libraryPrices(){
         JSONArray collection=data.optJSONArray("library");
-        if(busy || backoff>now() || collection==null || collection.length()==0 || MobileApi.fresh(data.optLong("librarySaved"),now()))return;
+        long now=now();
+        if(busy || backoff>now || collection==null || collection.length()==0 || MobileApi.fresh(data.optLong("librarySaved"),now)
+                || now-lastLibraryAttempt<LIBRARY_RETRY_SECONDS)return;
+        lastLibraryAttempt=now;
         final JSONObject snapshot=data;
         run(()->{
             JSONObject updated=shallowSnapshot(snapshot).put("library",api.library(collection)).put("librarySaved",now());
@@ -371,25 +447,56 @@ public final class MainActivity extends Activity {
     }
     void detailPrices(JSONObject game){
         if(!catalogAvailable() || catalogRetryAt()>now())return;
+        String id=Market.text(game,"id");
+        if(id.isEmpty() || !inFlightDetailIds.add(id))return;
         readIo.execute(()->{
-            if(isDestroyed() || !signedIn)return;
-            try{JSONObject item=api.detailPrices(game);runOnUiThread(()->{if(!isDestroyed() && signedIn)screen.detailResult(item);});}
-            catch(Exception ex){runOnUiThread(()->{if(!isDestroyed())screen.offerError(game,ex instanceof MobileApi.Failure?ex.getMessage():"Couldn’t refresh offers. Showing saved prices.");});}
+            try{
+                if(isDestroyed() || !signedIn)return;
+                JSONObject item=api.detailPrices(game);
+                runOnUiThread(()->{if(!isDestroyed() && signedIn)screen.detailResult(item);});
+            }catch(Exception ex){
+                runOnUiThread(()->{if(!isDestroyed())screen.offerError(game,ex instanceof MobileApi.Failure?ex.getMessage():"Couldn’t refresh offers. Showing saved prices.");});
+            }finally{
+                inFlightDetailIds.remove(id);
+            }
         });
     }
     void gameSection(JSONObject game,String tab,Consumer<JSONObject> done){
+        final String id=Market.text(game,"id");
+        final String sectionKey=id+":"+tab;
+        if(!id.isEmpty())synchronized(inFlightGameSections){
+            java.util.List<Consumer<JSONObject>> waiters=inFlightGameSections.get(sectionKey);
+            if(waiters!=null){waiters.add(done);return;}
+            waiters=new java.util.ArrayList<>();
+            waiters.add(done);
+            inFlightGameSections.put(sectionKey,waiters);
+        }
         readIo.execute(()->{
-            if(isDestroyed() || !signedIn)return;
-            JSONObject page;
-            try{page=new GameCatalog(api,vault).load(game,tab);}
-            catch(Exception e){page=new JSONObject();try{page.put("message","Couldn’t read this game’s details.");}catch(Exception ignored){}}
-            final JSONObject result=page;
-            runOnUiThread(()->{if(!isDestroyed() && signedIn)done.accept(result);});
+            JSONObject page=null;
+            try{
+                if(isDestroyed() || !signedIn)return;
+                try{page=new GameCatalog(api,vault).load(game,tab);}
+                catch(Exception e){page=new JSONObject();try{page.put("message","Couldn’t read this game’s details.");}catch(Exception ignored){}}
+            }finally{
+                final JSONObject result=page;
+                java.util.List<Consumer<JSONObject>> waiters;
+                if(!id.isEmpty())synchronized(inFlightGameSections){
+                    waiters=inFlightGameSections.remove(sectionKey);
+                }else{
+                    waiters=java.util.Collections.singletonList(done);
+                }
+                if(result!=null && waiters!=null && !waiters.isEmpty()){
+                    runOnUiThread(()->{
+                        if(!isDestroyed() && signedIn)for(Consumer<JSONObject> cb:waiters)cb.accept(result);
+                    });
+                }
+            }
         });
     }
     void editGameNote(JSONObject game){
         String id=Market.text(game,"id");
         run(()->api.gameNote(id),result->{
+            if(isFinishing() || isDestroyed())return;
             EditText input=new EditText(this);input.setMinLines(2);input.setMaxLines(7);input.setHint("Your note about this game");
             input.setText(Market.text(result,"note"));input.setSelection(input.length());
             LinearLayout frame=new LinearLayout(this);int pad=(int)(20*getResources().getDisplayMetrics().density);frame.setPadding(pad,0,pad,0);
@@ -404,6 +511,10 @@ public final class MainActivity extends Activity {
         });
     }
     void onlineSearch(String term,java.util.function.BooleanSupplier current,java.util.function.BiConsumer<JSONArray,String> partial,java.util.function.BiConsumer<JSONArray,String> done,Runnable onFinish){
+        if(term==null || TitleIndex.words(term).length()<2){
+            runOnUiThread(()->{if(!isDestroyed()){done.accept(new JSONArray(),"");onFinish.run();}});
+            return;
+        }
         readIo.execute(()->{
             try{
                 if(!current.getAsBoolean())return;
@@ -428,13 +539,19 @@ public final class MainActivity extends Activity {
                 runOnUiThread(()->{if(!isDestroyed() && current.getAsBoolean())partial.accept(secondPass,"");});
 
                 JSONArray filtered=api.filterPcSearchParallel(term,priced,AlertJob.LOOKUP_IO);
+                if(!current.getAsBoolean())return;
                 final JSONArray finalResult=filtered;
                 runOnUiThread(()->{if(!isDestroyed())done.accept(finalResult,"");});
             }catch(MobileApi.Failure e){
-                String error=e.getMessage();
-                if(e.status==429)runOnUiThread(()->pause(e.retry,e.proxy));
-                final String message=error;
-                runOnUiThread(()->{if(!isDestroyed())done.accept(null,message);});
+                final String message=e.getMessage();
+                final boolean rateLimited=e.status==429;
+                final int retry=e.retry;
+                final boolean proxy=e.proxy;
+                runOnUiThread(()->{
+                    if(isDestroyed())return;
+                    if(rateLimited)pause(retry,proxy);
+                    done.accept(null,message);
+                });
             }catch(Exception e){
                 runOnUiThread(()->{if(!isDestroyed())done.accept(null,"Catalog offline · showing saved matches");});
             }finally{
@@ -445,10 +562,11 @@ public final class MainActivity extends Activity {
     void changeRegion(String country) {
         if (country.equals(PricingRegion.current.country)) return;
         if (busy) { notice("Wait for the current sync to finish."); return; }
+        Context app = getApplicationContext();
         run(() -> {
             PricingRegion region = api.resolveRegion(country);
-            region.save(this);
-            getSystemService(android.app.NotificationManager.class).cancelAll();
+            region.save(app);
+            cancelNotifications();
             return new JSONObject();
         }, ignored -> recreate());
     }
@@ -469,8 +587,9 @@ public final class MainActivity extends Activity {
     }
 
     void readImageCacheSize(java.util.function.Consumer<Long> callback) {
+        Context app = getApplicationContext();
         readIo.execute(() -> {
-            long bytes = directorySize(com.bumptech.glide.Glide.getPhotoCacheDir(this));
+            long bytes = directorySize(com.bumptech.glide.Glide.getPhotoCacheDir(app));
             runOnUiThread(() -> { if (!isDestroyed()) callback.accept(bytes); });
         });
     }
@@ -540,7 +659,11 @@ public final class MainActivity extends Activity {
         }
     }
     private void applyPendingListChanges(JSONObject snapshot){
-        for(PendingListChange change:pendingListChanges.values()){
+        java.util.List<PendingListChange> changes;
+        synchronized(listMutationSeq){
+            changes=new java.util.ArrayList<>(pendingListChanges.values());
+        }
+        for(PendingListChange change:changes){
             try{replaceListSection(snapshot,change.list,change.game,change.add);}catch(Exception ignored){}
         }
     }
@@ -564,6 +687,7 @@ public final class MainActivity extends Activity {
         try{replaceListSection(data,list,game,add);}catch(Exception ignored){}
         note="";
         screen.listUpdated(id);
+        Context app=getApplicationContext();
         io.execute(()->{
             synchronized(listMutationSeq){
                 if(listMutationSeq.getOrDefault(key,0L)!=seq)return;
@@ -577,7 +701,7 @@ public final class MainActivity extends Activity {
                     if(universal!=null && universal.optBoolean("enabled"))
                         alerts.reconcileUniversal(snapshotToSave.optJSONArray("wishlist"));
                     if(!add && !api.hasCatalogAccess() && alerts.rules.has(id))alerts.disable(id);
-                    AlertJob.schedule(this,alerts.monitoring());
+                    AlertJob.schedule(app,alerts.monitoring());
                 }
                 runOnUiThread(()->{
                     if(isDestroyed())return;
@@ -598,6 +722,7 @@ public final class MainActivity extends Activity {
                     }
                 });
             }catch(Exception e){
+                final boolean stagedSession=e instanceof MobileApi.Failure && ((MobileApi.Failure)e).status==409 && hasNextSession();
                 runOnUiThread(()->{
                     if(isDestroyed())return;
                     boolean latest,restorePresent=false;
@@ -618,8 +743,10 @@ public final class MainActivity extends Activity {
                             note=failure.getMessage();
                             if(failure.retry>0)pause(failure.retry,failure.proxy);
                             if(failure.status==401 && signedIn)note="Your session needs attention. Reconnect IsThereAnyDeal in Account. Your saved lists are available.";
-                            if(failure instanceof MobileApi.Consent && signedIn)permissionDialog(((MobileApi.Consent)failure).scope);
-                            if(failure.status==409 && signedIn && !vault.read("nextSession").isEmpty())switchSessionDialog();
+                            if(!isFinishing()){
+                                if(failure instanceof MobileApi.Consent && signedIn)permissionDialog(((MobileApi.Consent)failure).scope);
+                                if(failure.status==409 && signedIn && stagedSession)switchSessionDialog();
+                            }
                         }else note="Couldn’t update your IsThereAnyDeal list. Changes were reverted.";
                         screen.listUpdated(id);
                     }
@@ -643,9 +770,13 @@ public final class MainActivity extends Activity {
         }catch(Exception e){return new JSONObject();}
     }
     void reloadAlerts(){
-        io.execute(()->{JSONObject next=readAlerts();runOnUiThread(()->{
-            if(!isDestroyed() && signedIn && !next.toString().equals(alertState.toString())){alertState=next;screen.render(false);}
-        });});
+        io.execute(()->{
+            JSONObject next=readAlerts();
+            String nextJson=next.toString();
+            runOnUiThread(()->{
+                if(!isDestroyed() && signedIn && !nextJson.equals(alertState.toString())){alertState=next;screen.render(false);}
+            });
+        });
     }
     JSONObject rule(String id){JSONObject rules=alertState.optJSONObject("rules");return rules==null?null:rules.optJSONObject(id);}
     JSONObject gameRule(String id) {
@@ -664,7 +795,9 @@ public final class MainActivity extends Activity {
             AlertJob.schedule(this,true);
             return new JSONObject().put("snapshot",updated).put("alerts",alerts.document);
         },result->{
-            data=result.optJSONObject("snapshot");alertState=result.optJSONObject("alerts");note="Price alert saved.";screen.render(false);
+            JSONObject updatedSnapshot=result.optJSONObject("snapshot");
+            if(updatedSnapshot!=null){applyPendingListChanges(updatedSnapshot);data=updatedSnapshot;}
+            alertState=result.optJSONObject("alerts");note="Price alert saved.";screen.render(false);
             if(android.os.Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
                 requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},82);
         });
@@ -692,15 +825,15 @@ public final class MainActivity extends Activity {
     }
     void readInbox(){
         run(()->{PriceAlerts alerts=new PriceAlerts(vault);alerts.markRead();return alerts.document;},
-            result->{alertState=result;getSystemService(android.app.NotificationManager.class).cancelAll();screen.render(false);});
+            result->{alertState=result;cancelNotifications();screen.render(false);});
     }
     void clearInbox(){
         run(()->{PriceAlerts alerts=new PriceAlerts(vault);alerts.clearInbox();return alerts.document;},
-            result->{alertState=result;getSystemService(android.app.NotificationManager.class).cancelAll();note="Alert history cleared.";screen.render(false);});
+            result->{alertState=result;cancelNotifications();note="Alert history cleared.";screen.render(false);});
     }
     void removeAlertEvent(String id){
         run(()->{PriceAlerts alerts=new PriceAlerts(vault);alerts.removeEvent(id);return alerts.document;},
-            result->{alertState=result;getSystemService(android.app.NotificationManager.class).cancel(id,1);note="Alert removed.";screen.render(false);});
+            result->{alertState=result;cancelNotification(id);note="Alert removed.";screen.render(false);});
     }
     void markEventRead(String id){
         io.execute(()->{
@@ -711,7 +844,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(()->{
                     if(!isDestroyed() && signedIn){
                         alertState=updated;
-                        getSystemService(android.app.NotificationManager.class).cancel(id,1);
+                        cancelNotification(id);
                         screen.render(false);
                     }
                 });
@@ -726,7 +859,7 @@ public final class MainActivity extends Activity {
             }
             return new JSONObject().put("alerts",alerts.document);
         },result->{
-            alertState=result.optJSONObject("alerts");getSystemService(android.app.NotificationManager.class).cancel(id,1);
+            alertState=result.optJSONObject("alerts");cancelNotification(id);
             screen.go("alerts");JSONObject game=result.optJSONObject("game");if(game!=null)screen.openRelated(game);
         });
     }
@@ -748,6 +881,7 @@ public final class MainActivity extends Activity {
         permissionDialog("");
     }
     private void permissionDialog(String permissions){
+        if(isFinishing() || isDestroyed())return;
         String message=permissions.contains("notes")?"Allow RupeeRaid to read and edit your ITAD game notes.":permissions.equals("ignored_write")?
             "Allow RupeeRaid to edit your ITAD Ignore List.":permissions.equals("coll_write")?"Allow RupeeRaid to edit your ITAD Collection.":"Renew access to your IsThereAnyDeal account.";
         new AlertDialog.Builder(this).setTitle("Reconnect IsThereAnyDeal").setMessage(message+" Choose the same account in your browser.")
@@ -755,12 +889,18 @@ public final class MainActivity extends Activity {
     }
     void clientDialog(){
         input("Public OAuth client ID",clientId,false,value->{
-            clientId=value.trim();accountPrefs().edit().putString("clientId",clientId).apply();
-            api=new MobileApi(vault,clientId,MobileApi::send);vault.remove("pending");
+            String trimmed=value==null?"":value.trim();
+            android.content.SharedPreferences.Editor editor=accountPrefs().edit();
+            if(trimmed.isEmpty())editor.remove("clientId");else editor.putString("clientId",trimmed);
+            editor.apply();
+            clientId=resolveClientId(trimmed);
+            api=new MobileApi(vault,clientId,MobileApi::send);
+            io.execute(()->vault.remove("pending"));
             notice("Register "+MobileApi.REDIRECT+" as the redirect URI on IsThereAnyDeal.");
         });
     }
     private void input(String title,String initial,boolean secret,Consumer<String> action){
+        if(isFinishing() || isDestroyed())return;
         EditText e=new EditText(this);e.setSingleLine();
         if(secret){e.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);}
         e.setText(initial);
@@ -774,48 +914,80 @@ public final class MainActivity extends Activity {
             e.setImeOptions(e.getImeOptions() | android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         }
         AlertDialog dialog=builder.create();
-        if(secret)dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        if(secret && dialog.getWindow()!=null)dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         dialog.show();
     }
     private static String b64(byte[] bytes){return Base64.encodeToString(bytes,Base64.URL_SAFE|Base64.NO_WRAP|Base64.NO_PADDING);}
-    private static String random(){byte[] b=new byte[32];new SecureRandom().nextBytes(b);return b64(b);}
+    private static String random(){byte[] b=new byte[32];RANDOM.nextBytes(b);return b64(b);}
     void signIn(){
         signIn("");
     }
     private void signIn(String extra){
-        if(clientId.isEmpty()){clientDialog();return;}
-        try{
-            String state=random(),verifier=random();
-            String challenge=b64(MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)));
-            String scope=api.requestedScopes(extra);
-            vault.write("pending",new JSONObject().put("state",state).put("verifier",verifier).put("time",now()).put("scope",scope).toString());
-            open(Uri.parse("https://isthereanydeal.com/oauth/authorize/").buildUpon()
-                .appendQueryParameter("response_type","code").appendQueryParameter("client_id",clientId)
-                .appendQueryParameter("redirect_uri",MobileApi.REDIRECT).appendQueryParameter("scope",scope)
-                .appendQueryParameter("state",state).appendQueryParameter("code_challenge",challenge)
-                .appendQueryParameter("code_challenge_method","S256").build());
-        }catch(Exception e){notice("Could not start secure sign-in on this phone.");}
+        if(busy || startingSignIn)return;
+        String activeClientId=resolveClientId(clientId);
+        if(activeClientId.isEmpty()){clientDialog();return;}
+        clientId=activeClientId;
+        final MobileApi activeApi=api;
+        startingSignIn=true;
+        io.execute(()->{
+            try{
+                String state=random(),verifier=random();
+                String challenge=b64(MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)));
+                String scope=activeApi.requestedScopes(extra);
+                vault.write("pending",new JSONObject().put("state",state).put("verifier",verifier).put("time",now()).put("scope",scope).toString());
+                Uri authorize=Uri.parse("https://isthereanydeal.com/oauth/authorize/").buildUpon()
+                    .appendQueryParameter("response_type","code").appendQueryParameter("client_id",activeClientId)
+                    .appendQueryParameter("redirect_uri",MobileApi.REDIRECT).appendQueryParameter("scope",scope)
+                    .appendQueryParameter("state",state).appendQueryParameter("code_challenge",challenge)
+                    .appendQueryParameter("code_challenge_method","S256").build();
+                runOnUiThread(()->{
+                    startingSignIn=false;
+                    if(isFinishing() || isDestroyed())return;
+                    open(authorize);
+                });
+            }catch(Exception e){
+                runOnUiThread(()->{
+                    startingSignIn=false;
+                    if(!isDestroyed())notice("Could not start secure sign-in on this phone.");
+                });
+            }
+        });
     }
     private boolean callback(Intent intent){
         Uri uri=intent==null?null:intent.getData();
         if(uri==null || !"in.rupeeraid.mobile".equals(uri.getScheme()) || !"signin".equals(uri.getHost()))return false;
         if(busy){deferred=intent;return true;}
         setIntent(new Intent());
-        try{
-            JSONObject pending=new JSONObject(vault.read("pending"));
-            if(!pending.getString("state").equals(uri.getQueryParameter("state")) || now()-pending.getLong("time")>900)throw new IllegalStateException();
-            vault.remove("pending");
-            String code=uri.getQueryParameter("code");
-            if(code==null || code.isEmpty()){notice("Sign-in was cancelled.");return true;}
-            boolean reconnect=signedIn;
-            run(()->{api.login(code,pending.getString("verifier"),pending.optString("scope",MobileApi.OLD_SCOPE));return new JSONObject();},result->{
-                signedIn=true;
-                if(BuildConfig.ITAD_STAGING_PROXY)accountPrefs().edit().putInt("introStep",2).apply();
-                if(reconnect){notice("IsThereAnyDeal reconnected. You can edit your lists.");screen.render(false);}
-                else if(accountPrefs().getInt("introStep",0)==1)screen.render(true);
-                else screen.go("home");
-            });
-        }catch(Exception e){notice("This sign-in link has expired. Start sign-in again.");}
+        final String returnedState=uri.getQueryParameter("state");
+        final String code=uri.getQueryParameter("code");
+        final boolean reconnect=signedIn;
+        run(()->{
+            final String verifier,scope;
+            try{
+                String raw=vault.read("pending");
+                if(raw.isEmpty())throw new MobileApi.Failure(400,0,"This sign-in link has expired. Start sign-in again.");
+                JSONObject pending=new JSONObject(raw);
+                String expectedState=Market.text(pending,"state");
+                if(expectedState.isEmpty() || !expectedState.equals(returnedState) || now()-pending.getLong("time")>900)
+                    throw new MobileApi.Failure(400,0,"This sign-in link has expired. Start sign-in again.");
+                vault.remove("pending");
+                if(code==null || code.isEmpty())return new JSONObject().put("cancelled",true);
+                verifier=pending.getString("verifier");
+                String savedScope=Market.text(pending,"scope");
+                scope=savedScope.isEmpty()?MobileApi.OLD_SCOPE:savedScope;
+            }catch(org.json.JSONException invalid){
+                throw new MobileApi.Failure(400,0,"This sign-in link has expired. Start sign-in again.");
+            }
+            api.login(code,verifier,scope);
+            return new JSONObject();
+        },result->{
+            if(result.optBoolean("cancelled")){notice("Sign-in was cancelled.");return;}
+            signedIn=true;
+            if(BuildConfig.ITAD_STAGING_PROXY)accountPrefs().edit().putInt("introStep",2).apply();
+            if(reconnect){notice("IsThereAnyDeal reconnected. You can edit your lists.");screen.render(false);}
+            else if(accountPrefs().getInt("introStep",0)==1)screen.render(true);
+            else screen.go("home");
+        });
         return true;
     }
     private void clearPrivateFiles(){
@@ -827,13 +999,16 @@ public final class MainActivity extends Activity {
     }
     private void resetDisplay(boolean connected){
         synchronized(listMutationSeq){listMutationSeq.clear();pendingListChanges.clear();}
-        getSystemService(android.app.NotificationManager.class).cancelAll();signedIn=connected;personal=false;
-        lastAutoAttempt=0;data=new JSONObject();alertState=new JSONObject();screen.reset();screen.render(false);
+        synchronized(inFlightGameSections){inFlightGameSections.clear();}
+        inFlightDetailIds.clear();
+        cancelNotifications();signedIn=connected;personal=false;
+        lastAutoAttempt=0;lastLibraryAttempt=0;data=new JSONObject();alertState=new JSONObject();screen.reset();screen.render(false);
     }
     private void switchSessionDialog(){
+        if(isFinishing() || isDestroyed())return;
         new AlertDialog.Builder(this).setTitle("Start a fresh account session?")
             .setMessage("ITAD could not confirm this is the same account. Starting fresh clears the alerts, inbox and personal key saved on this phone. Your lists will load from the account you just authorized.")
-            .setNegativeButton("Keep current session",(d,i)->vault.remove("nextSession"))
+            .setNegativeButton("Keep current session",(d,i)->io.execute(()->vault.remove("nextSession")))
             .setPositiveButton("Start fresh",(d,i)->run(()->{
                 JSONObject staged=new JSONObject(vault.read("nextSession"));
                 if(staged.getLong("time")+600<now())throw new MobileApi.Failure(400,0,"This authorization has expired. Reconnect again.");

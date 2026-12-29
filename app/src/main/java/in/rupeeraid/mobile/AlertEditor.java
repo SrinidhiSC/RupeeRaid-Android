@@ -30,6 +30,8 @@ final class AlertEditor {
     }
 
     private static void showDialog(MainActivity a, JSONObject game, boolean universal) {
+        if (a.isFinishing() || a.isDestroyed()) return;
+        if (!universal && game == null) return;
         MarketWidgets w = new MarketWidgets(a);
         String gameId = universal ? "" : Market.text(game, "id");
         JSONObject active = universal ? a.alertState.optJSONObject("universal") : a.gameRule(gameId);
@@ -112,9 +114,6 @@ final class AlertEditor {
                 LinearLayout row = (LinearLayout) entry.getValue()[0];
                 TextView label = (TextView) entry.getValue()[1];
                 View check = entry.getValue()[2];
-                row.setBackground(picked
-                        ? w.bordered(ColorUtils.blendARGB(PANEL, ACCENT, .16f), ACCENT, 1.5f, 12)
-                        : w.bordered(RAISED, ColorUtils.setAlphaComponent(LINE, 180), 1, 12));
                 label.setTextColor(picked ? WHITE : 0xffcbd5e1);
                 row.setSelected(picked);
                 check.setVisibility(picked ? View.VISIBLE : View.INVISIBLE);
@@ -124,6 +123,8 @@ final class AlertEditor {
             }
         };
 
+        int selectedTint = ColorUtils.blendARGB(PANEL, ACCENT, .16f);
+        int unselectedModeStroke = ColorUtils.setAlphaComponent(LINE, 180);
         for (String[] choice : choices) {
             LinearLayout opt = w.row();
             opt.setMinimumHeight(w.dp(46));
@@ -141,7 +142,10 @@ final class AlertEditor {
 
             modeViews.put(choice[0], new View[]{opt, label, check});
             opt.setContentDescription(choice[1]);
-            w.action(opt, w.bordered(RAISED, LINE, 1, 12), () -> {
+            android.graphics.drawable.StateListDrawable bg = new android.graphics.drawable.StateListDrawable();
+            bg.addState(new int[]{android.R.attr.state_selected}, w.bordered(selectedTint, ACCENT, 1.5f, 12));
+            bg.addState(new int[]{}, w.bordered(RAISED, unselectedModeStroke, 1, 12));
+            w.action(opt, bg, () -> {
                 selectedMode[0] = choice[0];
                 refreshModes.run();
             });
@@ -165,9 +169,6 @@ final class AlertEditor {
                 LinearLayout pill = (LinearLayout) entry.getValue()[0];
                 TextView label = (TextView) entry.getValue()[1];
                 View check = entry.getValue()[2];
-                pill.setBackground(picked
-                        ? w.bordered(ColorUtils.blendARGB(PANEL, ACCENT, .16f), ACCENT, 1, 10)
-                        : w.bordered(RAISED, LINE, 1, 10));
                 label.setTextColor(picked ? LILAC : MUTED);
                 pill.setSelected(picked);
                 check.setVisibility(picked ? View.VISIBLE : View.GONE);
@@ -204,14 +205,19 @@ final class AlertEditor {
             shopViews.put(shop, new View[]{pill, label, check});
             final int shopId = shop;
             pill.setContentDescription(Market.shopName(shop));
-            w.action(pill, w.bordered(RAISED, LINE, 1, 10), () -> {
+            android.graphics.drawable.StateListDrawable pillBg = new android.graphics.drawable.StateListDrawable();
+            pillBg.addState(new int[]{android.R.attr.state_selected}, w.bordered(selectedTint, ACCENT, 1, 10));
+            pillBg.addState(new int[]{}, w.bordered(RAISED, LINE, 1, 10));
+            w.action(pill, pillBg, () -> {
                 selectedShops.put(shopId, !Boolean.TRUE.equals(selectedShops.get(shopId)));
                 refreshShops.run();
             });
             colIndex++;
         }
         if (colIndex % 2 == 1 && gridRow != null) {
-            gridRow.addView(new View(a), new LinearLayout.LayoutParams(0, 0, 1));
+            LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(0, 0, 1);
+            sp.setMarginStart(w.dp(8));
+            gridRow.addView(new View(a), sp);
         }
         refreshShops.run();
 
@@ -313,7 +319,7 @@ final class AlertEditor {
             window.setAttributes(lp);
             window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         }
-        dialog.show();
+        MarketWidgets.showDialog(a, dialog);
     }
 
     private static TextView sectionHeading(MarketWidgets w, String label, int topDp) {

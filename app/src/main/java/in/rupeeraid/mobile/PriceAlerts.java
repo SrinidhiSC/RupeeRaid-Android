@@ -35,19 +35,23 @@ final class PriceAlerts {
         configure(game,mode,selections,target,"game");
         removeExclusion(Market.text(game,"id"));save();
     }
+    private static boolean isLowMode(String mode){
+        return LOW.equals(mode) || YEAR_LOW.equals(mode) || QUARTER_LOW.equals(mode) || STORE_LOW.equals(mode);
+    }
     private void configure(JSONObject game,String mode,JSONArray selections,long target,String source) throws Exception {
-        if(!Arrays.asList(LOW,YEAR_LOW,QUARTER_LOW,STORE_LOW,DROP,TARGET).contains(mode) || (TARGET.equals(mode) && target<0))throw new IllegalArgumentException("Invalid alert");
+        if((!isLowMode(mode) && !DROP.equals(mode) && !TARGET.equals(mode)) || (TARGET.equals(mode) && target<0))throw new IllegalArgumentException("Invalid alert");
         String id=UUID.fromString(game.getString("id")).toString();
         JSONArray stores=new JSONArray();
         for(int shop:Market.INR_SHOPS)if(includes(selections,shop))stores.put(shop);
         if(stores.length()==0)throw new IllegalArgumentException("Select at least one store");
         JSONObject previous=rules.optJSONObject(id);
+        JSONObject prevLast=previous==null?null:previous.optJSONObject("last");
         boolean same=previous!=null && mode.equals(previous.optString("mode")) && target==previous.optLong("target",-1);
         JSONObject last=new JSONObject();
         for(int shop:Market.INR_SHOPS){
             String key=String.valueOf(shop);
-            if(same && includes(stores,shop) && previous.getJSONObject("last").has(key))
-                last.put(key,previous.getJSONObject("last").getJSONObject(key));
+            if(same && includes(stores,shop) && prevLast!=null && prevLast.has(key))
+                last.put(key,prevLast.getJSONObject(key));
         }
         JSONObject ref=new JSONObject(game.toString());ref.remove("offers");ref.remove("deal");
         rules.put(id,new JSONObject().put("game",ref).put("mode",mode).put("shops",stores).put("target",target).put("last",last).put("source",source));
@@ -61,6 +65,7 @@ final class PriceAlerts {
     void reconcileUniversal(JSONArray wishlist) throws Exception {
         JSONObject universal=document.optJSONObject("universal");if(universal==null || !universal.optBoolean("enabled"))return;
         String mode=universal.optString("mode",LOW);JSONArray stores=universal.optJSONArray("shops");
+        if(stores==null || stores.length()==0)return;
         Set<String> current=new HashSet<>();
         for(JSONObject game:Market.objects(wishlist)){
             String id=Market.text(game,"id");if(id.isEmpty())continue;current.add(id);
@@ -137,33 +142,40 @@ final class PriceAlerts {
         JSONArray events=new JSONArray();
         for(Iterator<String> it=rules.keys();it.hasNext();){
             String id=it.next();JSONObject rule=rules.getJSONObject(id);
+            JSONObject game=rule.getJSONObject("game");
+            if(!Market.pcEdition(game))continue;
+            JSONArray shops=rule.optJSONArray("shops");
             Map<Integer,JSONObject> best=new TreeMap<>();
             for(JSONObject offer:Market.objects(prices.optJSONArray(id))){
                 int shop=offer.optInt("shopId",-1);
-                if(!Market.pcEdition(rule.getJSONObject("game")) || !Market.pcOffer(offer) || !includes(rule.optJSONArray("shops"),shop) || Market.shopName(shop).isEmpty()
+                if(!Market.pcOffer(offer) || !includes(shops,shop) || Market.shopName(shop).isEmpty()
                         || !PricingRegion.current.country.equals(Market.text(offer,"country")) || !PricingRegion.current.currency.equals(Market.text(offer,"currency"))
                         || offer.has("cachedAt") || offer.optLong("paise",-1)<0 || offer.optLong("reportedAt")<=0 || !Market.active(offer,now))continue;
                 JSONObject other=best.get(shop);
                 if(other==null || offer.getLong("paise")<other.getLong("paise")
                         || offer.getLong("paise")==other.getLong("paise") && offer.optLong("reportedAt")>other.optLong("reportedAt"))best.put(shop,offer);
             }
+            JSONObject last=rule.getJSONObject("last");
+            String mode=rule.getString("mode");
+            boolean lowMode=isLowMode(mode);
+            boolean universal="universal".equals(rule.optString("source"));
             for(Map.Entry<Integer,JSONObject> row:best.entrySet()){
-                JSONObject offer=row.getValue(),last=rule.getJSONObject("last");
-                String shop=String.valueOf(row.getKey()),mode=rule.getString("mode");
+                JSONObject offer=row.getValue();
+                String shop=String.valueOf(row.getKey());
                 JSONObject prev=last.optJSONObject(shop);
                 long amount=offer.getLong("paise"),reported=offer.getLong("reportedAt");
                 if(prev!=null && reported<prev.optLong("reported"))continue;
                 Market.LowPeriod period=Market.lowPeriod(offer);
                 boolean low=periodQualifies(mode,period,offer);
                 String delivered=prev==null?"":Market.text(prev,"lastEvent");
-                boolean initialLow=delivered.isEmpty() && low && "universal".equals(rule.optString("source"));
+                boolean initialLow=delivered.isEmpty() && low && universal;
                 if(prev!=null || initialLow){
                     long was=prev==null?amount:prev.getLong("amount");
-                    boolean qualifies=initialLow || (Arrays.asList(LOW,YEAR_LOW,QUARTER_LOW,STORE_LOW).contains(mode)?low && (!prev.optBoolean("low") || amount<was)
+                    boolean qualifies=initialLow || (lowMode?low && (!prev.optBoolean("low") || amount<was)
                         :TARGET.equals(mode)?was>rule.getLong("target") && amount<=rule.getLong("target"):amount<was);
                     String key=reported+"@"+amount;
                     if(qualifies && !delivered.equals(key)){
-                        JSONObject event=new JSONObject().put("id",UUID.randomUUID().toString()).put("game",rule.getJSONObject("game"))
+                        JSONObject event=new JSONObject().put("id",UUID.randomUUID().toString()).put("game",game)
                             .put("shop",Market.shopName(row.getKey())).put("mode",mode)
                             .put("period",period.name()).put("storeLow",Market.storeLow(offer))
                             .put("when",now).put("seenAt",reported)

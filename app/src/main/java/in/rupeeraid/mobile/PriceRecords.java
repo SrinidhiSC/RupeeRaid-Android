@@ -77,20 +77,28 @@ final class PriceRecords {
     Low period(int index){
         if(index==0)return confirmedLow(index,all);
         ZonedDateTime now=ZonedDateTime.now(ZoneOffset.UTC);
+        Instant nowInstant=now.toInstant();
         Instant start=now.minusMonths(index==1?12:3).toInstant();
         Low result=null;
+        Instant resultTime=null;
         for(NavigableMap<Instant,Low> timeline:changes.values()){
             Map.Entry<Instant,Low> active=timeline.floorEntry(start);
             if(active==null || active.getValue()==null || active.getValue().amount!=provider[index])continue;
-            if(result==null || active.getKey().isAfter(Instant.parse(result.time)))result=active.getValue();
+            if(result==null || active.getKey().isAfter(resultTime)){
+                result=active.getValue();
+                resultTime=active.getKey();
+            }
         }
         for(Low value:observations){
             // A dated native offer must match the published period low or a known all-time minimum.
             if(provider[index]>=0 && value.amount!=provider[index] && (all==null || all.amount!=value.amount))continue;
             try{
                 Instant seen=Instant.parse(value.time);
-                if(!seen.isBefore(start) && !seen.isAfter(now.toInstant()) && (result==null || value.amount<result.amount
-                        || value.amount==result.amount && seen.isAfter(Instant.parse(result.time))))result=value;
+                if(!seen.isBefore(start) && !seen.isAfter(nowInstant) && (result==null || value.amount<result.amount
+                        || (value.amount==result.amount && seen.isAfter(resultTime)))){
+                    result=value;
+                    resultTime=seen;
+                }
             }catch(java.time.DateTimeException invalid){/* Undated records cannot establish period membership. */}
         }
         if(result==null && provider[index]>=0){

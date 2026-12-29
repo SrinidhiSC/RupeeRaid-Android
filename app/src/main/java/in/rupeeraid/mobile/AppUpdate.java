@@ -22,7 +22,6 @@ import org.json.JSONObject;
 final class AppUpdate {
     private static final String ORIGIN="https://rupeeraid-updates-staging.rupeeraid-api.workers.dev";
     private static final long MAX_APK_BYTES=25L*1024*1024;
-    static final String MIME="application/vnd.android.package-archive";
 
     static final class Release {
         final String name,checksum;

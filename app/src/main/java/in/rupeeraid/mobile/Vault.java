@@ -26,7 +26,7 @@ final class Vault implements MobileApi.Storage {
     }
     private String regionalName(String name) {
         switch (name) {
-            case "lists": case "snapshot": case "quotes": case "waitPrices": case "collectionPrices":
+            case "lists": case "discoveryCache": case "snapshot": case "quotes": case "waitPrices": case "collectionPrices":
             case "cacheGeneration": case "priceAlerts": case "searchCache": return region.prefix() + name;
             default: return name.startsWith("guide-") ? region.prefix() + name : name;
         }
@@ -57,11 +57,13 @@ final class Vault implements MobileApi.Storage {
         AtomicFile target=file(name);
         try {
             byte[] data = target.readFully();
+            if (data.length < 28) throw new java.security.GeneralSecurityException("Encrypted payload too short.");
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(128, Arrays.copyOf(data, 12)));
+            cipher.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(128, data, 0, 12));
             return new String(cipher.doFinal(data, 12, data.length - 12), StandardCharsets.UTF_8);
         } catch (Exception unavailable) {
-            if (unavailable instanceof java.security.KeyException) cachedKey = null;
+            if (unavailable instanceof java.security.GeneralSecurityException
+                    || unavailable instanceof java.security.ProviderException) cachedKey = null;
             if ("oauth".equals(name) || "personalKey".equals(name)) {
                 if (!(unavailable instanceof java.io.FileNotFoundException) || target.getBaseFile().exists())
                     throw new CredentialUnavailable(unavailable);
@@ -82,14 +84,15 @@ final class Vault implements MobileApi.Storage {
             stream.write(cipher.doFinal(value.getBytes(StandardCharsets.UTF_8)));
             target.finishWrite(stream);
         } catch (Exception ex) {
-            if (ex instanceof java.security.KeyException) cachedKey = null;
+            if (ex instanceof java.security.GeneralSecurityException
+                    || ex instanceof java.security.ProviderException) cachedKey = null;
             target.failWrite(stream);
             throw ex;
         }
     }
     public void remove(String name) { synchronized(Vault.class){file(name).delete();} }
     void clearRegionalData(){
-        File[] files=context.getNoBackupFilesDir().listFiles((dir,name)->name.startsWith("region-") || name.startsWith("guide-") || Arrays.asList("lists","snapshot","quotes","waitPrices","collectionPrices","priceAlerts","searchCache","cacheGeneration").contains(name));
+        File[] files=context.getNoBackupFilesDir().listFiles((dir,name)->name.startsWith("region-") || name.startsWith("guide-") || Arrays.asList("lists","discoveryCache","snapshot","quotes","waitPrices","collectionPrices","priceAlerts","searchCache","cacheGeneration").contains(name));
         if(files!=null)for(File item:files)new AtomicFile(item).delete();
     }
 }

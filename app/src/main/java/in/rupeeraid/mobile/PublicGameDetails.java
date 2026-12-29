@@ -12,9 +12,52 @@ final class PublicGameDetails {
     private static final Pattern PAGE = Pattern.compile("(?m)^\\s*var page\\s*=\\s*(\\[.*\\]);\\s*$");
     private static final Pattern CONTEXT = Pattern.compile("(?m)^\\s*var g\\s*=\\s*(\\{.*\\});\\s*$");
     private static final Pattern PURCHASE = Pattern.compile("(?is)<h2\\b[^>]*\\bid=\"(bundle_purchase_label_|game_area_purchase_section_add_to_cart_title_)(\\d+)\"[^>]*>\\s*Buy\\s+([^<]+)");
+    private static final long INFO_TTL_MS = 5 * 60_000L;
+    private static final class CachedInfo {
+        final long savedAt;
+        final JSONObject editorial;
+        final CookieManager guest;
+        final String token;
+        CachedInfo(long savedAt,JSONObject editorial,CookieManager guest,String token){
+            this.savedAt=savedAt;this.editorial=editorial;this.guest=guest;this.token=token;
+        }
+    }
+    private static final Map<String,CachedInfo> INFO_CACHE = new LinkedHashMap<String,CachedInfo>(8,0.75f,true){
+        @Override protected boolean removeEldestEntry(Map.Entry<String,CachedInfo> eldest){return size()>8;}
+    };
+
+    private static CachedInfo getCachedInfo(String key){
+        synchronized(INFO_CACHE){
+            CachedInfo entry=INFO_CACHE.get(key);
+            if(entry==null)return null;
+            if(System.currentTimeMillis()-entry.savedAt>=INFO_TTL_MS){INFO_CACHE.remove(key);return null;}
+            return entry;
+        }
+    }
+    private static CachedInfo fetchInfo(String id,String slug) throws Exception {
+        String key=id+"|"+slug;
+        CachedInfo hit=getCachedInfo(key);
+        if(hit!=null)return hit;
+        CookieManager guest=new CookieManager(null,CookiePolicy.ACCEPT_ORIGINAL_SERVER);
+        String html=read(URI.create("https://isthereanydeal.com/game/"+slug+"/info/"),guest,null,null);
+        JSONObject editorial=null;
+        try{editorial=parseEditorial(id,html);}catch(Exception ignored){}
+        String token=null;
+        try{
+            Matcher context=CONTEXT.matcher(html);
+            if(context.find())token=new JSONObject(context.group(1)).getJSONObject("user").getString("token");
+        }catch(Exception ignored){}
+        CachedInfo info=new CachedInfo(System.currentTimeMillis(),editorial,guest,token);
+        if(editorial!=null || token!=null){
+            synchronized(INFO_CACHE){INFO_CACHE.put(key,info);}
+        }
+        return info;
+    }
 
     static JSONObject editorial(String id,String slug) throws Exception {
         if(!slug.matches("[a-z0-9][a-z0-9-]*"))throw new IOException("Missing game slug");
+        CachedInfo info=fetchInfo(id,slug);
+        if(info.editorial!=null)return new JSONObject(info.editorial.toString());
         return parseEditorial(id,read("https://isthereanydeal.com/game/"+slug+"/info/"));
     }
 
@@ -29,13 +72,9 @@ final class PublicGameDetails {
 
     static JSONArray relations(String id,String slug) throws Exception {
         if(!slug.matches("[a-z0-9][a-z0-9-]*"))throw new IOException("Missing game slug");
-        CookieManager guest=new CookieManager(null,CookiePolicy.ACCEPT_ORIGINAL_SERVER);
-        String page=read(URI.create("https://isthereanydeal.com/game/"+slug+"/info/"),guest,null,null);
-        Matcher game=PAGE.matcher(page),context=CONTEXT.matcher(page);
-        if(!game.find() || !id.equals(new JSONArray(game.group(1)).getJSONObject(1).getJSONObject("game").getString("id"))
-                || !context.find())throw new IOException("Game context unavailable");
-        String token=new JSONObject(context.group(1)).getJSONObject("user").getString("token");
-        String response=read(URI.create("https://isthereanydeal.com/api/game/info/"),guest,token,new JSONObject().put("gid",id).toString());
+        CachedInfo info=fetchInfo(id,slug);
+        if(info.editorial==null || info.token==null)throw new IOException("Game context unavailable");
+        String response=read(URI.create("https://isthereanydeal.com/api/game/info/"),info.guest,info.token,new JSONObject().put("gid",id).toString());
         return relatedGames(new JSONObject(response).getJSONObject("games"));
     }
 
@@ -103,7 +142,7 @@ final class PublicGameDetails {
                 conn.setRequestProperty("Content-Type","application/json");
                 conn.setRequestProperty("ITAD-SessionToken",token);
                 for(Map.Entry<String,List<String>> header:guest.get(uri,Collections.emptyMap()).entrySet())
-                    conn.setRequestProperty(header.getKey(),String.join("; ",header.getValue()));
+                    if(!header.getValue().isEmpty())conn.setRequestProperty(header.getKey(),String.join("; ",header.getValue()));
                 conn.setDoOutput(true);
                 try(OutputStream out=conn.getOutputStream()){out.write(body.getBytes(StandardCharsets.UTF_8));}
             }

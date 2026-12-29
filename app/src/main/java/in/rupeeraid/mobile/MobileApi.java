@@ -33,7 +33,9 @@ final class MobileApi {
             "/v1/lookup/id/shop/61/v1", "/v1/lookup/shop/61/id/v1",
             "/v1/lookup/shop/35/id/v1", "/v1/lookup/shop/16/id/v1"));
     private static final String TOKEN = "https://isthereanydeal.com/oauth/token/";
+    private static final Set<String> ITAD_HOSTS = new HashSet<>(Arrays.asList("api.isthereanydeal.com", "isthereanydeal.com"));
     private static final int WINDOW = 300, BATCH = 200;
+    private static final long TOKEN_SKEW_SECONDS = 60;
     static final int CACHE_SECONDS = 3600;
     void beginRefresh() throws Exception { store.write("cacheGeneration",UUID.randomUUID().toString()); }
     String generation() { return (stagingProxy?"staging-proxy-v2:":"regional-offers-v2:")+store.read("cacheGeneration"); }
@@ -75,17 +77,44 @@ final class MobileApi {
     }
     static String encode(String s) throws Exception {return URLEncoder.encode(s,"UTF-8");}
     static int retry(String raw) {
-        if(raw!=null) try{return Math.max(1,Integer.parseInt(raw));}catch(NumberFormatException ignored){}
-        if(raw!=null) try{return (int)Math.max(1,ZonedDateTime.parse(raw, DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()-now());}
-        catch(RuntimeException ignored){}
+        if(raw!=null){
+            String value=raw.trim();
+            try{return Math.max(1,Integer.parseInt(value));}catch(NumberFormatException ignored){}
+            try{
+                long delta=ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()-now();
+                return (int)Math.min(86400,Math.max(1,delta));
+            }catch(RuntimeException ignored){}
+        }
         return WINDOW;
+    }
+    static Failure tokenError(int status,String retryAfter,String errorBody) {
+        if(status==400 && errorBody!=null && !errorBody.isEmpty()){
+            try{
+                String code=Market.text(new JSONObject(errorBody),"error");
+                if("temporarily_unavailable".equals(code) || "server_error".equals(code))
+                    return new Failure(503,0,"IsThereAnyDeal authorization is temporarily unavailable. Try again shortly.");
+                if("slow_down".equals(code))
+                    return new Failure(429,retry(retryAfter),"IsThereAnyDeal's rate limit was reached.");
+            }catch(Exception ignored){}
+        }
+        return new Failure(401,0,"IsThereAnyDeal declined authorization. Sign in again.");
+    }
+    private static String readBounded(InputStream stream,int limit) throws IOException {
+        if(stream==null)return "";
+        try(BufferedReader reader=new BufferedReader(new InputStreamReader(stream,StandardCharsets.UTF_8))){
+            StringBuilder raw=new StringBuilder();char[] buf=new char[1024];int n;
+            while((n=reader.read(buf))!=-1 && raw.length()<limit){
+                raw.append(buf,0,Math.min(n,limit-raw.length()));
+            }
+            return raw.toString().trim();
+        }
     }
     static Object send(String url,String method,String header,String credential,String format,String body) throws Exception {
         URI uri = new URI(url);
         boolean proxy=STAGING_HOST.equals(uri.getHost());
         if(!"https".equals(uri.getScheme()) || uri.getPort()!=-1 || uri.getRawUserInfo()!=null
                 || !(proxy ? proxyAllows(method,uri.getRawPath()) && "Authorization".equals(header) && BuildConfig.ITAD_STAGING_PROXY
-                        : Arrays.asList("api.isthereanydeal.com","isthereanydeal.com").contains(uri.getHost())))
+                        : ITAD_HOSTS.contains(uri.getHost())))
             throw new IOException("Invalid IsThereAnyDeal endpoint.");
         HttpURLConnection c=(HttpURLConnection)uri.toURL().openConnection();
         try {
@@ -103,7 +132,9 @@ final class MobileApi {
                     proxy?"RupeeRaid staging is rate limited. Try again later.":"IsThereAnyDeal's rate limit was reached.");
             if("ITAD-API-Key".equals(header) && (status==401 || status==403))
                 throw new Failure(403,0,"IsThereAnyDeal declined this personal pricing key.");
-            if(status==401 || (url.equals(TOKEN) && status==400))
+            if(url.equals(TOKEN) && status==400)
+                throw tokenError(status,c.getHeaderField("Retry-After"),readBounded(c.getErrorStream(),4096));
+            if(status==401)
                 throw new Failure(401,0,"IsThereAnyDeal declined authorization. Sign in again.");
             if(status==403)throw new Failure(403,0,proxy?"This ITAD account does not have staging access.":"IsThereAnyDeal has not granted access to this feature.");
             if(status<200 || status>=300)throw new Failure(status,0,(proxy?"RupeeRaid staging":"IsThereAnyDeal")+" returned HTTP "+status+".");
@@ -151,30 +182,67 @@ final class MobileApi {
         try{return saved("quota").optLong(proxy?"proxyAfter":"after");}
         catch(Exception ignored){return 0;}
     }
+    private static String readScope(JSONObject token) {
+        if (token == null) return "";
+        Object raw = token.opt("scope");
+        if (raw instanceof JSONArray) {
+            JSONArray array = (JSONArray) raw;
+            List<String> items = new ArrayList<>(array.length());
+            for (int i = 0; i < array.length(); i++) {
+                String value = array.optString(i).trim();
+                if (!value.isEmpty() && !"null".equalsIgnoreCase(value)) items.add(value);
+            }
+            return String.join(" ", items);
+        }
+        String value = Market.text(token, "scope");
+        return value.isEmpty() ? "" : value.replaceAll("\\s+", " ");
+    }
+    private static long skewSeconds(JSONObject token) {
+        long expiresIn = token.optLong("expires_in", 3600);
+        if (expiresIn <= 0) return TOKEN_SKEW_SECONDS;
+        return Math.min(TOKEN_SKEW_SECONDS, Math.max(5, expiresIn / 4));
+    }
     private JSONObject token(String params,String previousRefresh,String fallbackScope) throws Exception {
-        JSONObject result=(JSONObject)request(TOKEN,"POST","","","application/x-www-form-urlencoded",
-                "client_id="+encode(clientId)+"&"+params);
-        if(!"Bearer".equalsIgnoreCase(result.optString("token_type")) || result.optString("access_token").isEmpty())
+        if(clientId==null || clientId.trim().isEmpty())
+            throw new Failure(400,0,"IsThereAnyDeal client ID is missing.");
+        Object raw=request(TOKEN,"POST","","","application/x-www-form-urlencoded",
+                "client_id="+encode(clientId.trim())+"&"+params);
+        if(!(raw instanceof JSONObject))throw new IOException("Incomplete OAuth response.");
+        JSONObject result=(JSONObject)raw;
+        String tokenType=Market.text(result,"token_type"),accessToken=Market.text(result,"access_token");
+        if(!"Bearer".equalsIgnoreCase(tokenType) || accessToken.isEmpty())
             throw new IOException("Incomplete OAuth response.");
+        result.put("access_token",accessToken);
         if(Market.text(result,"refresh_token").isEmpty() && !previousRefresh.isEmpty())result.put("refresh_token",previousRefresh);
-        result.put("expires",now()+result.optLong("expires_in",3600));
-        if(result.isNull("scope"))result.put("scope",fallbackScope);
+        long expiresIn=result.optLong("expires_in",3600);
+        if(expiresIn<=0)expiresIn=3600;
+        result.put("expires_in",expiresIn);
+        result.put("expires",now()+expiresIn);
+        String scope=readScope(result);
+        String fallback=fallbackScope==null || fallbackScope.trim().isEmpty()?OLD_SCOPE:fallbackScope.trim().replaceAll("\\s+"," ");
+        result.put("scope",scope.isEmpty()?fallback:scope);
         return result;
     }
     void login(String code,String verifier) throws Exception {
         login(code,verifier,OLD_SCOPE);
     }
     void login(String code,String verifier,String requestedScope) throws Exception {
-        JSONObject next=token("grant_type=authorization_code&code="+encode(code)+"&redirect_uri="+encode(REDIRECT)+"&code_verifier="+encode(verifier),"",requestedScope);
-        JSONObject previous=saved("oauth");
-        if(previous.has("access_token")){
-            String before=subject(previous),after=subject(next);
-            if(before.isEmpty() || !before.equals(after)){
-                store.write("nextSession",new JSONObject().put("time",now()).put("token",next).toString());
-                throw new Failure(409,0,"Could not confirm the same ITAD account. Your session was kept. To switch accounts, sign out first.");
+        synchronized (OAUTH_LOCK) {
+            JSONObject next=token("grant_type=authorization_code&code="+encode(code)+"&redirect_uri="+encode(REDIRECT)+"&code_verifier="+encode(verifier),"",requestedScope);
+            JSONObject previous=saved("oauth");
+            if(!Market.text(previous,"access_token").isEmpty()){
+                String before=subject(previous),after=subject(next);
+                if(before.isEmpty() || !before.equals(after)){
+                    store.write("nextSession",new JSONObject().put("time",now()).put("token",next).toString());
+                    throw new Failure(409,0,"Could not confirm the same ITAD account. Your session was kept. To switch accounts, sign out first.");
+                }
+                if(Market.text(next,"refresh_token").isEmpty()){
+                    String priorRefresh=Market.text(previous,"refresh_token");
+                    if(!priorRefresh.isEmpty())next.put("refresh_token",priorRefresh);
+                }
             }
+            store.write("oauth",next.toString());store.remove("nextSession");
         }
-        store.write("oauth",next.toString());store.remove("nextSession");
     }
     // Compare only access tokens obtained directly from the provider over TLS.
     private static String subject(JSONObject token){
@@ -187,12 +255,15 @@ final class MobileApi {
         }catch(Exception ignored){return "";}
     }
     boolean permits(String scope) throws Exception {
-        return Arrays.asList(saved("oauth").optString("scope",OLD_SCOPE).split("\\s+")).contains(scope);
+        String granted=readScope(saved("oauth"));
+        if(granted.isEmpty())granted=OLD_SCOPE;
+        return Arrays.asList(granted.split("\\s+")).contains(scope);
     }
     String requestedScopes(String extra) throws Exception{
         Set<String> scopes=new LinkedHashSet<>(Arrays.asList(OLD_SCOPE.split(" ")));
-        List<String> existing=Arrays.asList(saved("oauth").optString("scope","").split("\\s+"));
-        List<String> requested=Arrays.asList(extra.split(" "));
+        String existingRaw=readScope(saved("oauth"));
+        List<String> existing=existingRaw.isEmpty()?Collections.emptyList():Arrays.asList(existingRaw.split("\\s+"));
+        List<String> requested=extra==null || extra.trim().isEmpty()?Collections.emptyList():Arrays.asList(extra.trim().split("\\s+"));
         for(String value:Arrays.asList("coll_write","ignored_write","notes_read","notes_write"))
             if(existing.contains(value) || requested.contains(value))scopes.add(value);
         return String.join(" ",scopes);
@@ -200,17 +271,22 @@ final class MobileApi {
     private String bearer(String rejected) throws Exception {
         synchronized (OAUTH_LOCK) {
             JSONObject token=saved("oauth");
-            String current="Bearer "+token.optString("access_token");
-            if(!rejected.isEmpty() && !current.equals(rejected) && token.optLong("expires")>now()+10) {
+            String access=Market.text(token,"access_token");
+            String current="Bearer "+access;
+            long skew=skewSeconds(token);
+            if(!access.isEmpty() && !rejected.isEmpty() && !current.equals(rejected) && token.optLong("expires")>now()+skew) {
                 return current;
             }
-            if(token.optLong("expires")<=now()+10 || current.equals(rejected)) {
-                String refresh=token.optString("refresh_token");
+            if(access.isEmpty() || token.optLong("expires")<=now()+skew || current.equals(rejected)) {
+                String refresh=Market.text(token,"refresh_token");
                 if(refresh.isEmpty())throw new Failure(401,0,"Sign in again to renew your session.");
-                token=token("grant_type=refresh_token&refresh_token="+encode(refresh),refresh,token.optString("scope",OLD_SCOPE));
+                String fallbackScope=readScope(token);
+                if(fallbackScope.isEmpty())fallbackScope=OLD_SCOPE;
+                token=token("grant_type=refresh_token&refresh_token="+encode(refresh),refresh,fallbackScope);
                 store.write("oauth",token.toString());
+                access=Market.text(token,"access_token");
             }
-            return "Bearer "+token.getString("access_token");
+            return "Bearer "+access;
         }
     }
     private Object account(String path,String method,String body) throws Exception {
@@ -350,40 +426,63 @@ final class MobileApi {
             for(JSONObject game:Market.objects(snapshot.optJSONArray(list)))consistentLows(game.optJSONArray("offers"));
         return snapshot;
     }
+    private static final Set<String> IN_FLIGHT_QUOTES = new HashSet<>();
     private void quotes(Collection<String> ids,String key,JSONObject book,long ttl) throws Exception {
+        if(ids.isEmpty())return;
         String generation=generation();
-        ArrayList<String> missing=new ArrayList<>();
+        Set<String> missingSet=new LinkedHashSet<>();
         synchronized(QUOTES_LOCK) {
-            JSONObject latest=saved("quotes");
-            for(Iterator<String> it=latest.keys();it.hasNext();){
-                String k=it.next();
-                if(!book.has(k))book.put(k,latest.get(k));
-            }
-            for(String id:ids){JSONObject row=book.optJSONObject(id);if(row==null || !generation.equals(row.optString("generation")) || row.optLong("saved")+ttl<=now())missing.add(id);}
-        }
-        for(int offset=0;offset<missing.size();offset+=BATCH) {
-            List<String> batch=missing.subList(offset,Math.min(offset+BATCH,missing.size()));
-            JSONArray prices=(JSONArray)pricing("/games/prices/v3?country="+PricingRegion.current.country+"&vouchers=true","POST",key,new JSONArray(batch).toString());
-            Map<String,JSONObject> byGame=new HashMap<>();
-            for(int i=0;i<prices.length();i++){
-                JSONObject rec=prices.getJSONObject(i);JSONArray rows=rec.getJSONArray("deals");List<JSONObject> parsed=new ArrayList<>();
-                JSONObject lows=rec.optJSONObject("historyLow");
-                for(int j=0;j<rows.length();j++){JSONObject item=offer(rows.optJSONObject(j),lows==null?null:lows.optJSONObject("all"),lows);if(item!=null)parsed.add(item);}
-                parsed.sort(Comparator.comparingLong(item->item.optLong("paise",Long.MAX_VALUE)));
-                byGame.put(rec.getString("id"),new JSONObject().put("items",consistentLows(new JSONArray(parsed))).put("periods",lows));
-            }
-            synchronized(QUOTES_LOCK) {
-                JSONObject latest=saved("quotes");
-                long ts=now();
-                for(String id:batch){
-                    JSONObject result=byGame.get(id);
-                    // ITAD omits editions without current offers from successful batches.
-                    if(result==null)result=new JSONObject().put("items",new JSONArray());
-                    result.put("saved",ts).put("generation",generation);
-                    book.put(id,result);
-                    latest.put(id,result);
+            long deadline=System.currentTimeMillis()+30000L;
+            while(true){
+                boolean waiting=false;
+                for(String id:ids){
+                    if(IN_FLIGHT_QUOTES.contains(id)){waiting=true;break;}
                 }
-                store.write("quotes",latest.toString());
+                if(!waiting || System.currentTimeMillis()>=deadline)break;
+                QUOTES_LOCK.wait(Math.max(1L,deadline-System.currentTimeMillis()));
+            }
+            JSONObject latest=saved("quotes");
+            long ts=now();
+            for(String id:ids){
+                if(!book.has(id) && latest.has(id))book.put(id,latest.get(id));
+                JSONObject row=book.optJSONObject(id);
+                if(row==null || !generation.equals(row.optString("generation")) || row.optLong("saved")+ttl<=ts){
+                    if(IN_FLIGHT_QUOTES.add(id))missingSet.add(id);
+                }
+            }
+        }
+        if(missingSet.isEmpty())return;
+        ArrayList<String> missing=new ArrayList<>(missingSet);
+        try {
+            for(int offset=0;offset<missing.size();offset+=BATCH) {
+                List<String> batch=missing.subList(offset,Math.min(offset+BATCH,missing.size()));
+                JSONArray prices=(JSONArray)pricing("/games/prices/v3?country="+PricingRegion.current.country+"&vouchers=true","POST",key,new JSONArray(batch).toString());
+                Map<String,JSONObject> byGame=new HashMap<>();
+                for(int i=0;i<prices.length();i++){
+                    JSONObject rec=prices.getJSONObject(i);JSONArray rows=rec.getJSONArray("deals");List<JSONObject> parsed=new ArrayList<>();
+                    JSONObject lows=rec.optJSONObject("historyLow");
+                    for(int j=0;j<rows.length();j++){JSONObject item=offer(rows.optJSONObject(j),lows==null?null:lows.optJSONObject("all"),lows);if(item!=null)parsed.add(item);}
+                    parsed.sort(Comparator.comparingLong(item->item.optLong("paise",Long.MAX_VALUE)));
+                    byGame.put(rec.getString("id"),new JSONObject().put("items",consistentLows(new JSONArray(parsed))).put("periods",lows));
+                }
+                synchronized(QUOTES_LOCK) {
+                    JSONObject latest=saved("quotes");
+                    long ts=now();
+                    for(String id:batch){
+                        JSONObject result=byGame.get(id);
+                        // ITAD omits editions without current offers from successful batches.
+                        if(result==null)result=new JSONObject().put("items",new JSONArray());
+                        result.put("saved",ts).put("generation",generation);
+                        book.put(id,result);
+                        latest.put(id,result);
+                    }
+                    store.write("quotes",latest.toString());
+                }
+            }
+        } finally {
+            synchronized(QUOTES_LOCK) {
+                IN_FLIGHT_QUOTES.removeAll(missingSet);
+                QUOTES_LOCK.notifyAll();
             }
         }
     }
@@ -434,7 +533,7 @@ final class MobileApi {
         JSONObject cache = saved(cacheName);
         String generation=generation();
         long completed = cache.optLong("completed");
-        if (!ids.equals(cache.optString("ids")) || !generation.equals(cache.optString("generation")) || (completed>0 && completed+ttl<=now())
+        if (!cache.has("offers") || !cache.has("pages") || !ids.equals(cache.optString("ids")) || !generation.equals(cache.optString("generation")) || (completed>0 && completed+ttl<=now())
                 || cache.optLong("started")+86400<=now()) {
             cache = new JSONObject().put("generation",generation).put("ids",ids).put("started",now()).put("offers",new JSONObject()).put("pages",new JSONObject());
         }
@@ -486,7 +585,7 @@ final class MobileApi {
         String key = pricingKey();
         if (key.isEmpty() && !stagingProxy) return game;
         String id = game.getString("id");
-        JSONObject book = saved("quotes");
+        JSONObject book = new JSONObject();
         try {
             quotes(Collections.singleton(id),key,book,CACHE_SECONDS);
         } catch (IOException unavailable) {
@@ -497,18 +596,41 @@ final class MobileApi {
         return new JSONObject(game.toString()).put("offers",consistentLows(quote.getJSONArray("items"))).put("periods",quote.optJSONObject("periods"));
     }
 
+    private static final String[] DISCOVERY_SECTIONS = {"deals","trending","lows","best","free"};
     private JSONObject accountLists() throws Exception {
+        String generation = generation();
+        long ts = now();
         JSONObject lists = saved("lists");
-        if (lists.has("best") && generation().equals(lists.optString("generation")) && fresh(lists.optLong("saved"),now())) return lists;
+        if (lists.has("best") && generation.equals(lists.optString("generation")) && fresh(lists.optLong("saved"),ts)) return lists;
         JSONObject fresh = new JSONObject();
-        JSONObject profile = (JSONObject)account("/user/info/v2","GET",null);
-        String username=Market.text(profile,"username");
-        fresh.put("name",username.isEmpty()?Market.text(lists,"name"):username);
+        JSONObject cachedDiscovery = saved("discoveryCache");
+        boolean reuseDiscovery = cachedDiscovery.has("best")
+                && generation.equals(cachedDiscovery.optString("generation"))
+                && fresh(cachedDiscovery.optLong("saved"),ts);
+        if (reuseDiscovery) {
+            fresh.put("name", Market.text(cachedDiscovery,"name"));
+        } else {
+            JSONObject profile = (JSONObject)account("/user/info/v2","GET",null);
+            String username=Market.text(profile,"username");
+            fresh.put("name",username.isEmpty()?Market.text(lists,"name"):username);
+        }
         fresh.put("wishlist",account("/waitlist/games/v1","GET",null));
         fresh.put("library",account("/collection/games/v1","GET",null));
         fresh.put("ignored",account("/ignored/games/v1","GET",null));
-        for (String section : Arrays.asList("deals","trending","lows","best","free")) fresh.put(section,discovery(section));
-        fresh.put("saved",now()).put("generation",generation());
+        if (reuseDiscovery) {
+            for (String section : DISCOVERY_SECTIONS) fresh.put(section,cachedDiscovery.getJSONArray(section));
+            fresh.put("saved",cachedDiscovery.getLong("saved")).put("generation",generation);
+        } else {
+            JSONObject discoveryOut = new JSONObject().put("name",Market.text(fresh,"name"))
+                    .put("saved",ts).put("generation",generation);
+            for (String section : DISCOVERY_SECTIONS) {
+                JSONArray feed = discovery(section);
+                fresh.put(section,feed);
+                discoveryOut.put(section,feed);
+            }
+            fresh.put("saved",ts).put("generation",generation);
+            store.write("discoveryCache",discoveryOut.toString());
+        }
         store.write("lists",fresh.toString());
         return fresh;
     }
@@ -528,7 +650,7 @@ final class MobileApi {
             if (!catalogQuotes) {
                 amounts = listPrices(lists.getJSONArray("wishlist"),true,CACHE_SECONDS);
             } else {
-                JSONObject book = saved("quotes");
+                JSONObject book = new JSONObject();
                 quotes(titles.keySet(),key,book,CACHE_SECONDS);
                 for (String id : titles.keySet()) amounts.put(id,book.getJSONObject(id).getJSONArray("items"));
             }
@@ -577,9 +699,11 @@ final class MobileApi {
         String generation=generation();
         synchronized(SEARCH_LOCK) {
             JSONObject cached = saved("searchCache");
+            if(!generation.equals(cached.optString("generation")))return null;
             JSONArray history=cached.optJSONArray("entries");
+            long ts=now();
             for(JSONObject entry:Market.objects(history)){
-                if(!fresh(entry.optLong("saved"),now()) || !cached.optString("generation").equals(generation))continue;
+                if(!fresh(entry.optLong("saved"),ts))continue;
                 if(term.equals(entry.optString("query")))return entry.getJSONArray("results");
             }
         }
@@ -590,14 +714,16 @@ final class MobileApi {
         String generation=generation();
         synchronized(SEARCH_LOCK) {
             JSONObject cached = saved("searchCache");
-            JSONArray history=cached.optJSONArray("entries"),recent=new JSONArray();
+            JSONArray history=generation.equals(cached.optString("generation"))?cached.optJSONArray("entries"):null;
+            JSONArray recent=new JSONArray();
+            long ts=now();
             for(JSONObject entry:Market.objects(history)){
-                if(!fresh(entry.optLong("saved"),now()) || !cached.optString("generation").equals(generation))continue;
+                if(!fresh(entry.optLong("saved"),ts))continue;
                 if(term.equals(entry.optString("query")))continue;
                 recent.put(entry);
             }
             while(recent.length()>=16)recent.remove(0);
-            recent.put(new JSONObject().put("query",term).put("saved",now()).put("results",result));
+            recent.put(new JSONObject().put("query",term).put("saved",ts).put("results",result));
             store.write("searchCache",new JSONObject().put("generation",generation).put("entries",recent).toString());
         }
     }
@@ -608,9 +734,7 @@ final class MobileApi {
         return (JSONArray)pricing("/games/search/v1?results=25&title="+encode(query.trim()),"GET",key,null);
     }
 
-    JSONArray filterPcSearchParallel(String query,JSONArray games,java.util.concurrent.ExecutorService pool) throws Exception {
-        String key = pricingKey();
-        Set<String> pending=new LinkedHashSet<>(),confirmed=new HashSet<>();
+    private static void classifyPcCandidates(JSONArray games,Set<String> pending,Set<String> confirmed) throws Exception {
         for(JSONObject game:Market.objects(games)){
             if(!Market.pcEdition(game))continue;
             String id=game.getString("id");
@@ -620,28 +744,109 @@ final class MobileApi {
             }
             if(desktop)confirmed.add(id);else pending.add(id);
         }
-        if(!pending.isEmpty()){
-            String body=new JSONArray(pending).toString();
-            int[] shops={61,35,16};
-            List<java.util.concurrent.Future<JSONObject>> futures=new ArrayList<>(shops.length);
-            for(int shop:shops){
-                final String path="/lookup/shop/"+shop+"/id/v1";
-                futures.add(pool.submit(()->(JSONObject)pricing(path,"POST",key,body)));
+    }
+
+    private static final long PC_MAP_HIT_TTL = 7L * 24 * 60 * 60;
+    private static final long PC_MAP_MISS_TTL = CACHE_SECONDS;
+    private static final int PC_MAP_MAX = 1000;
+
+    private JSONObject readPcMappings() {
+        synchronized (SEARCH_LOCK) {
+            try { return saved("pcMappings"); }
+            catch (Exception corrupt) { return new JSONObject(); }
+        }
+    }
+    private void savePcMappings(Collection<String> hits, Collection<String> misses) {
+        if (hits.isEmpty() && misses.isEmpty()) return;
+        synchronized (SEARCH_LOCK) {
+            try {
+                JSONObject cached = saved("pcMappings");
+                long ts = now();
+                List<String> stale = new ArrayList<>();
+                for (Iterator<String> it = cached.keys(); it.hasNext(); ) {
+                    String k = it.next();
+                    long raw = cached.optLong(k, 0);
+                    long age = ts - Math.abs(raw);
+                    long limit = raw > 0 ? PC_MAP_HIT_TTL : PC_MAP_MISS_TTL;
+                    if (raw == 0 || age >= limit || age < 0) stale.add(k);
+                }
+                for (String k : stale) cached.remove(k);
+                for (String id : hits) cached.put(id, ts);
+                for (String id : misses) cached.put(id, -ts);
+                while (cached.length() > PC_MAP_MAX) {
+                    Iterator<String> it = cached.keys();
+                    if (!it.hasNext()) break;
+                    it.next();
+                    it.remove();
+                }
+                store.write("pcMappings", cached.toString());
+            } catch (Exception ignored) {}
+        }
+    }
+    private void applyPcMappingCache(Set<String> pending, Set<String> confirmed) {
+        if (pending.isEmpty()) return;
+        JSONObject cached = readPcMappings();
+        long ts = now();
+        for (Iterator<String> it = pending.iterator(); it.hasNext(); ) {
+            String id = it.next();
+            long raw = cached.optLong(id, 0);
+            if (raw > 0 && ts >= raw && ts - raw < PC_MAP_HIT_TTL) {
+                confirmed.add(id);
+                it.remove();
+            } else if (raw < 0 && ts >= -raw && ts - (-raw) < PC_MAP_MISS_TTL) {
+                it.remove();
             }
+        }
+    }
+    private static void applyMappedShop(JSONObject mapped, Set<String> pending, Set<String> confirmed, Set<String> newHits) {
+        if (mapped == null) return;
+        for (Iterator<String> it = pending.iterator(); it.hasNext(); ) {
+            String id = it.next();
+            JSONArray ids = mapped.optJSONArray(id);
+            if (ids != null && ids.length() > 0) {
+                confirmed.add(id);
+                newHits.add(id);
+                it.remove();
+            }
+        }
+    }
+
+    JSONArray filterPcSearchParallel(String query,JSONArray games,java.util.concurrent.ExecutorService pool) throws Exception {
+        String key = pricingKey();
+        Set<String> pending=new LinkedHashSet<>(),confirmed=new HashSet<>(),newHits=new HashSet<>();
+        classifyPcCandidates(games,pending,confirmed);
+        applyPcMappingCache(pending,confirmed);
+        if(!pending.isEmpty()){
             IOException firstError=null;
-            for(java.util.concurrent.Future<JSONObject> future:futures){
-                try{
-                    JSONObject mapped=future.get();
-                    if(mapped==null)continue;
-                    for(Iterator<String> it=pending.iterator();it.hasNext();){
-                        String id=it.next();JSONArray ids=mapped.optJSONArray(id);
-                        if(ids!=null && ids.length()>0){confirmed.add(id);it.remove();}
+            boolean allQueried=true;
+            // Query Steam (61) first; most PC titles resolve there, avoiding 2 extra lookup calls.
+            try{
+                JSONObject steam=(JSONObject)pricing("/lookup/shop/61/id/v1","POST",key,new JSONArray(pending).toString());
+                applyMappedShop(steam,pending,confirmed,newHits);
+            }catch(IOException ex){
+                firstError=ex;
+                allQueried=false;
+            }
+            if(!pending.isEmpty()){
+                String body=new JSONArray(pending).toString();
+                int[] rest={35,16};
+                List<java.util.concurrent.Future<JSONObject>> futures=new ArrayList<>(rest.length);
+                for(int shop:rest){
+                    final String path="/lookup/shop/"+shop+"/id/v1";
+                    futures.add(pool.submit(()->(JSONObject)pricing(path,"POST",key,body)));
+                }
+                for(java.util.concurrent.Future<JSONObject> future:futures){
+                    try{
+                        applyMappedShop(future.get(),pending,confirmed,newHits);
+                    }catch(Exception ex){
+                        allQueried=false;
+                        if(ex instanceof InterruptedException)Thread.currentThread().interrupt();
+                        Throwable cause=ex instanceof java.util.concurrent.ExecutionException && ex.getCause()!=null?ex.getCause():ex;
+                        if(cause instanceof IOException && firstError==null)firstError=(IOException)cause;
                     }
-                }catch(Exception ex){
-                    Throwable cause=ex instanceof java.util.concurrent.ExecutionException && ex.getCause()!=null?ex.getCause():ex;
-                    if(cause instanceof IOException && firstError==null)firstError=(IOException)cause;
                 }
             }
+            savePcMappings(newHits,allQueried?pending:Collections.emptySet());
             if(confirmed.isEmpty() && firstError!=null)throw firstError;
         }
         JSONArray result=new JSONArray();
@@ -665,16 +870,10 @@ final class MobileApi {
     }
 
     private JSONArray pcSearchResults(JSONArray games,String key) throws Exception {
-        Set<String> pending=new LinkedHashSet<>(),confirmed=new HashSet<>();
-        for(JSONObject game:Market.objects(games)){
-            if(!Market.pcEdition(game))continue;
-            String id=game.getString("id");
-            boolean desktop=false;
-            for(JSONObject offer:Market.objects(game.optJSONArray("offers"))){
-                if(Market.supports(offer,"PC") || Market.pcOffer(offer) && offer.optInt("shopId")==61){desktop=true;break;}
-            }
-            if(desktop)confirmed.add(id);else pending.add(id);
-        }
+        Set<String> pending=new LinkedHashSet<>(),confirmed=new HashSet<>(),newHits=new HashSet<>();
+        classifyPcCandidates(games,pending,confirmed);
+        applyPcMappingCache(pending,confirmed);
+        boolean allQueried=true;
         // Catalog mappings survive a delisting. They identify the edition without furnishing a price.
         for(int shop:new int[]{61,35,16}){
             if(pending.isEmpty())break;
@@ -685,14 +884,13 @@ final class MobileApi {
                 mapped=(JSONObject)pricing(path,"POST",key,body);
             }
             catch(IOException unavailable){
+                allQueried=false;
                 if(confirmed.isEmpty())throw unavailable;
                 break;
             }
-            for(Iterator<String> it=pending.iterator();it.hasNext();){
-                String id=it.next();JSONArray ids=mapped.optJSONArray(id);
-                if(ids!=null && ids.length()>0){confirmed.add(id);it.remove();}
-            }
+            applyMappedShop(mapped,pending,confirmed,newHits);
         }
+        savePcMappings(newHits,allQueried?pending:Collections.emptySet());
         JSONArray result=new JSONArray();
         for(JSONObject game:Market.objects(games))if(confirmed.contains(game.optString("id")))result.put(game);
         return result;
@@ -702,13 +900,39 @@ final class MobileApi {
     private JSONArray priceCatalog(JSONArray found,String key) throws Exception {
         Map<String,JSONObject> titles=new LinkedHashMap<>();
         collect(titles,found);
-        JSONObject book=saved("quotes"),prices=new JSONObject();
+        JSONObject book=new JSONObject(),prices=new JSONObject();
         quotes(titles.keySet(),key,book,CACHE_SECONDS);
         for(String id:titles.keySet())prices.put(id,book.getJSONObject(id).getJSONArray("items"));
         return games(found,prices);
     }
     void changeWaitlist(String id,boolean add) throws Exception {
         changeList("wishlist",id,add);
+    }
+    private void pruneListPriceCache(String cacheName, String removedId) {
+        try {
+            JSONObject cache = saved(cacheName);
+            if (!cache.has("completed") || !cache.has("offers")) {
+                store.remove(cacheName);
+                return;
+            }
+            String rawIds = cache.optString("ids");
+            if (rawIds.isEmpty()) {
+                store.remove(cacheName);
+                return;
+            }
+            List<String> kept = new ArrayList<>();
+            boolean found = false;
+            for (String part : rawIds.split(",")) {
+                if (removedId.equals(part)) found = true;
+                else if (!part.isEmpty()) kept.add(part);
+            }
+            if (!found) return;
+            cache.put("ids", String.join(",", kept));
+            cache.getJSONObject("offers").remove(removedId);
+            store.write(cacheName, cache.toString());
+        } catch (Exception ignored) {
+            store.remove(cacheName);
+        }
     }
     void changeList(String list,String id,boolean add) throws Exception {
         UUID.fromString(id);
@@ -722,16 +946,31 @@ final class MobileApi {
         if(!permits(scope))throw new Consent(scope);
         account(path,add?"PUT":"DELETE",new JSONArray().put(id).toString());
         store.remove("lists");
-        if(list.equals("wishlist"))store.remove("waitPrices");
-        if(list.equals("library"))store.remove("collectionPrices");
+        if(list.equals("wishlist")){
+            if(add)store.remove("waitPrices");
+            else pruneListPriceCache("waitPrices",id);
+        }
+        if(list.equals("library")){
+            if(add)store.remove("collectionPrices");
+            else pruneListPriceCache("collectionPrices",id);
+        }
     }
-    JSONObject monitoredPrices(JSONObject rules) throws Exception {
-        return monitoredPrices(rules,null);
+    private JSONArray freshCachedWishlist() {
+        try {
+            JSONObject lists = saved("lists");
+            long ts = now(), savedAt = lists.optLong("saved");
+            if (lists.has("wishlist") && generation().equals(lists.optString("generation"))
+                    && savedAt > 0 && ts >= savedAt && ts - savedAt < WINDOW) {
+                return lists.optJSONArray("wishlist");
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
     JSONObject monitoredPrices(PriceAlerts alerts) throws Exception {
         JSONArray wishlist=null;
         if(alerts.universalEnabled()){
-            wishlist=(JSONArray)account("/waitlist/games/v1","GET",null);
+            wishlist=freshCachedWishlist();
+            if(wishlist==null)wishlist=(JSONArray)account("/waitlist/games/v1","GET",null);
             alerts.reconcileUniversal(wishlist);
         }
         return monitoredPrices(alerts.rules,wishlist);
@@ -742,11 +981,14 @@ final class MobileApi {
         if(ids.isEmpty())return result;
         String key=pricingKey();
         if(stagingProxy || !key.isEmpty()){
-            JSONObject book=saved("quotes");quotes(ids,key,book,WINDOW);
+            JSONObject book=new JSONObject();quotes(ids,key,book,WINDOW);
             for(String id:ids)result.put(id,consistentLows(book.getJSONObject(id).getJSONArray("items")));
             return result;
         }
-        if(wishlist==null)wishlist=(JSONArray)account("/waitlist/games/v1","GET",null);
+        if(wishlist==null){
+            wishlist=freshCachedWishlist();
+            if(wishlist==null)wishlist=(JSONArray)account("/waitlist/games/v1","GET",null);
+        }
         JSONObject all=listPrices(wishlist,true,WINDOW);
         for(String id:ids)result.put(id,consistentLows(all.optJSONArray(id)));
         return result;

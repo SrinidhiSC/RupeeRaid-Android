@@ -49,7 +49,7 @@ public final class UpdateJob extends JobService {
             NotificationChannel channel=manager.getNotificationChannel(CHANNEL);
             if(channel.getImportance()==NotificationManager.IMPORTANCE_NONE)return;
             Intent open=new Intent(context,MainActivity.class).setAction(OPEN);
-            PendingIntent intent=PendingIntent.getActivity(context,JOB,open,PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent intent=PendingIntent.getActivity(context,JOB,open,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
             manager.notify(JOB,new Notification.Builder(context,CHANNEL)
                     .setSmallIcon(R.drawable.logo_amoled_pitch)
                     .setContentTitle("RupeeRaid update available").setContentText(release.description()+" · Tap to download")
@@ -63,7 +63,7 @@ public final class UpdateJob extends JobService {
         int run=++generation;
         IO.execute(()->{
             if(run!=generation)return;
-            if(BuildConfig.ITAD_STAGING_PROXY)check(getApplicationContext());
+            if(BuildConfig.ITAD_STAGING_PROXY && !BuildConfig.BETA_BUILD)check(getApplicationContext());
             if(run==generation)jobFinished(params,false);
         });
         return true;
